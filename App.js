@@ -608,11 +608,21 @@ const App = () => {
     setDeskLayout(currentDesk.driveId, newLayout);
   }, [mode, currentDesk, setDeskLayout]);
 
+  // In library mode a freshly added item can land on a later page (or be hidden by
+  // an active search/filter). Put its name into the Library search bar so it shows.
+  const [librarySearchRequest, setLibrarySearchRequest] = useState(null);
+  const revealInLibrary = useCallback((name) => {
+    const q = String(name || '').trim();
+    if (mode !== 'library' || !q) return;
+    setLibrarySearchRequest({ query: q, nonce: Date.now() });
+  }, [mode]);
+
   const handleFileChange = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
     const driveId = await addItem(file.name, file.type, file, googleUserEmail);
     addToDeskIfActive(inferStore(file.name, file.type), driveId);
+    revealInLibrary(file.name);
     e.target.value = '';
   };
 
@@ -621,6 +631,7 @@ const App = () => {
     if (!file) return;
     const driveId = await addItem(file.name, file.type, file, googleUserEmail);
     addToDeskIfActive(inferStore(file.name, file.type), driveId);
+    revealInLibrary(file.name);
     e.target.value = '';
   };
 
@@ -849,19 +860,19 @@ const App = () => {
       className: 'hidden',
     }),
     isNewNoteOpen && React.createElement(NewNoteModal, {
-      onSave: async (name, type, data) => { const id = await addItem(name, type, data, googleUserEmail); addToDeskIfActive('notes', id); },
+      onSave: async (name, type, data) => { const id = await addItem(name, type, data, googleUserEmail); addToDeskIfActive('notes', id); revealInLibrary(name); },
       onClose: () => setIsNewNoteOpen(false),
     }),
     isYoutubeOpen && React.createElement(NewYoutubeModal, {
-      onSave: async (name, type, data) => { const id = await addItem(name, type, data, googleUserEmail); addToDeskIfActive('videos', id); },
+      onSave: async (name, type, data) => { const id = await addItem(name, type, data, googleUserEmail); addToDeskIfActive('videos', id); revealInLibrary(name); },
       onClose: () => setIsYoutubeOpen(false),
     }),
     isChannelOpen && React.createElement(NewChannelModal, {
-      onSave: async (channelData) => { const id = await addChannel({ ...channelData, ownerEmail: normalizedUserEmail }); addToDeskIfActive('channel', id); },
+      onSave: async (channelData) => { const id = await addChannel({ ...channelData, ownerEmail: normalizedUserEmail }); addToDeskIfActive('channel', id); revealInLibrary(channelData.name || channelData.handle); },
       onClose: () => setIsChannelOpen(false),
     }),
     isUrlOpen && React.createElement(NewUrlModal, {
-      onSave: async (name, type, data) => { const id = await addItem(name, type, data, googleUserEmail); addToDeskIfActive('books', id); },
+      onSave: async (name, type, data) => { const id = await addItem(name, type, data, googleUserEmail); addToDeskIfActive('books', id); revealInLibrary(name); },
       onClose: () => setIsUrlOpen(false),
     }),
     React.createElement(
@@ -954,6 +965,7 @@ const App = () => {
           onRegisterDeskLayoutSync: (fn) => { deskLayoutSyncFnRef.current = fn; },
           onRegisterSetSharedWith: (fn) => { setSharedWithFnRef.current = fn; },
           itemDownloadProgress,
+          searchRequest: librarySearchRequest,
         })
       ),
 

@@ -103,6 +103,7 @@ export const Library = ({
   onRegisterDeskLayoutSync,
   onRegisterSetSharedWith,
   itemDownloadProgress,
+  searchRequest,
 }) => {
   const isEditor = userType === 'master' || userType === 'editor';
   const showLibraryAddMenu = isEditor || (userType === 'viewer' && typeof onAddDesk === 'function');
@@ -133,6 +134,15 @@ export const Library = ({
   const [libraryDisplayPolicy, setLibraryDisplayPolicy] = useState(() => readLibraryDisplayPolicy());
   const [theme, setTheme] = useState(() => readTheme());
   const [activeFilters,    setActiveFilters]    = useState(new Set());
+
+  // App asks us to show a just-added item: put its name in the search bar and
+  // drop type filters so the new record is visible.
+  useEffect(() => {
+    if (!searchRequest || !searchRequest.query) return;
+    setSearchQuery(searchRequest.query);
+    setActiveFilters(new Set());
+    setSearchSuggestIndex(-1);
+  }, [searchRequest]);
   const [coverPickerTarget, setCoverPickerTarget] = useState(null);
 
   const [syncResult,  setSyncResult]  = useState(null);
