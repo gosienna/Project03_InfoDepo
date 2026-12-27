@@ -790,8 +790,7 @@ export const Desk = ({
   onOpenFile,
   onOpenImage,
   onOpenUrl,
-  onSetItemDriveId,
-  getBookByDriveId,
+  syncHelpers,
   onRequestDeleteItem,
   onRequestDeleteChannel,
   onCreateDesk,
@@ -799,8 +798,7 @@ export const Desk = ({
   itemDownloadProgress,
 }) => {
   const { uploadStatuses, handleUpload, handleChannelUpload } = useDriveTileUpload({
-    onSetDriveId: onSetItemDriveId || (async () => {}),
-    getRecordByDriveId: getBookByDriveId,
+    syncHelpers,
     scheduleShareAclReconcile: undefined,
   });
 
@@ -2517,7 +2515,7 @@ export const Desk = ({
                   onSelect: onSelectItem,
                   readOnly,
                   onDelete: !readOnly && onRequestDeleteItem ? onRequestDeleteItem : undefined,
-                  onUpload: !readOnly && onSetItemDriveId ? handleUpload : undefined,
+                  onUpload: !readOnly && syncHelpers ? handleUpload : undefined,
                   uploadStatus: uploadStatuses[libraryItemKey(entry)] ?? null,
                   onSetTags: onSetTags ? (v, tags) => onSetTags(v, v.idbStore, tags) : undefined,
                   onSetSharedWith: onSetSharedWith ? (v, emails) => onSetSharedWith(v, v.idbStore, emails) : undefined,
@@ -2538,7 +2536,7 @@ export const Desk = ({
                   onSelect: onSelectChannel,
                   readOnly,
                   onDelete: !readOnly && onRequestDeleteChannel ? onRequestDeleteChannel : undefined,
-                  onUpload: !readOnly && onSetItemDriveId ? handleChannelUpload : undefined,
+                  onUpload: !readOnly && syncHelpers ? handleChannelUpload : undefined,
                   uploadStatus: uploadStatuses[channelUploadKey(entry)] ?? null,
                   onSetTags: onSetTags ? (c, tags) => onSetTags(c, 'channels', tags) : undefined,
                   onSetSharedWith: onSetSharedWith ? (c, emails) => onSetSharedWith(c, 'channels', emails) : undefined,

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-A client-side media library and reader. Content (books, notes, YouTube links, URL bookmarks, images, channels, desks) is imported from local files or Google Drive and stored as blobs in IndexedDB (`InfoDepo` database, schema version 11). Records use a stable local `driveId` (`local:{store}:{uuid}`) plus optional `driveFileId` for Google Drive — see [`documents/data-stores.md`](documents/data-stores.md). There is no backend; everything runs in the browser and syncs directly to Google Drive over OAuth.
+A client-side media library and reader. Content (books, notes, YouTube links, URL bookmarks, images, channels, desks) is imported from local files or Google Drive and stored as blobs in IndexedDB (`InfoDepo` database, schema version 11). Records are keyed by `driveId` (`local:{store}:{uuid}`, replaced by the Google file ID on first upload) plus optional `driveFileId` for Google Drive — see [`documents/data-stores.md`](documents/data-stores.md). There is no backend; everything runs in the browser and syncs directly to Google Drive over OAuth.
 
 > For deeper detail see [`documents/`](documents/) — keep these in sync when you change the corresponding behavior:
 > - [Architecture](documents/architecture.md)
@@ -23,7 +23,7 @@ A client-side media library and reader. Content (books, notes, YouTube links, UR
 - **React 18.3.1** — functional components, hooks only, **no JSX** (`React.createElement()` throughout)
 - **Vite 6.2.0** — dev server on port 3001; three build entry points (`index.html`, `reader.html`, `pdf-reader.html`)
 - **Tailwind CSS**, **EPUB.js/foliate-js**, **KaTeX 0.16.11** — all CDN-loaded, not bundled
-- **IndexedDB** (`InfoDepo`, v11) — stores: `books` (also holds standalone images), `notes`, `videos` (YouTube links + URL bookmarks), `images` (legacy), `channels`, `desks`, `pdfAnnotations`
+- **IndexedDB** (`InfoDepo`, v11) — stores: `books` (also URL bookmarks), `notes`, `videos` (YouTube links), `images` (standalone images), `channels`, `desks`, `pdfAnnotations`
 - **Google OAuth 2.0 + Drive API v3** — backup/sync, item-level share ACLs, `config.json`-based role/config storage
 - **YouTube Data API v3** — channel video listing (reuses `VITE_API_KEY`)
 - **Playwright** — headless browser testing
@@ -77,7 +77,7 @@ Tailwind is CDN-loaded with no build-time config, so the user-selectable accent 
 
 Sharing is **item-level**, not link-based: every content record carries `sharedWith: string[]` and `ownerEmail`. There is no `shares` IndexedDB store (removed in schema v7).
 
-- `master`/`editor` can edit `sharedWith` on records they own; edits trigger a debounced Drive ACL reconcile (`utils/driveSharePermissions.js`) and a rewrite of the owner's `_infodepo_index.json` discovery file.
+- `master`/`editor` can edit `sharedWith` on records they own; edits trigger a debounced Drive ACL reconcile (`utils/driveSharePermissions.js`) and a patch of the item's entry in the owner's `_infodepo_index.json` discovery file.
 - `viewer` is read-only; it discovers shared content by reading peer folder IDs from `config.json`, fetching each peer's `_infodepo_index.json`, downloading rows where it appears in `sharedWith`, and pruning rows that are no longer shared.
 - Adding an item/channel/nested-desk to a desk that already has `sharedWith` recipients auto-propagates those recipients to the new record.
 
@@ -90,7 +90,8 @@ Local file import (EPUB/PDF/TXT/Markdown/image) needs no credentials. `NewNoteMo
 ## Key Conventions
 
 - **No JSX anywhere** — `React.createElement()` only.
-- **`driveId` is the permanent key**; `driveFileId` is Drive-only and mutated in place on upload/sync — never re-key a record when it gets a Drive copy.
+- **`driveId` changes once**, from `local:…` to the Google ID, on first upload (`setItemDriveId`). After an upload use the returned `newDriveId`; never keep using the old key.
+- **Match Drive files by ID, never by name**, and send Drive writes through `utils/driveClient.js` (reserved IDs, retries, locks) and `patchOwnerIndex`. Run `npm run test:sync:headless` after touching sync.
 - **Role gates live in `App.js`/`Library.js`**, not scattered per-component; check `userType` before adding new role-conditional UI.
 - Both `reader.html` and `pdf-reader.html` must stay registered in `vite.config.js`'s `build.rollupOptions.input` — a new standalone reader tab needs an entry there too.
 
@@ -102,6 +103,7 @@ npm run test:epub:headless     # Headless via Playwright (requires `npm run dev`
 npm run test:epub:prod         # Same suite against a deployed URL (default: GitHub Pages)
 npm run test:txt               # Open TXT viewer test page in browser
 npm run test:txt:headless      # Headless TXT test via Playwright
+npm run test:sync:headless     # Drive sync scenarios against a fake Drive (no dev server needed)
 ```
 
 See [documents/testing.md](documents/testing.md). Note: that doc and [documents/dev-setup.md](documents/dev-setup.md) still reference an `npm run test:drive` script and `VITE_TEST_*` env vars that no longer exist in this repo — disregard those sections.

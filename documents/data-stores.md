@@ -6,10 +6,10 @@ Current IndexedDB database: `InfoDepo`, schema version `11`.
 
 | Store | Purpose |
 |------|---------|
-| `books` | EPUB/PDF/TXT content and **standalone images** (`type.startsWith('image/')`) |
+| `books` | EPUB/PDF/TXT and web URL bookmarks (`application/x-url`) |
 | `notes` | Markdown notes (with optional inline `assets`) |
-| `videos` | YouTube link records (`application/x-youtube`) and web URL bookmarks (`application/x-url`) |
-| `images` | legacy note images (new notes prefer `note.assets`) |
+| `videos` | YouTube link records (`application/x-youtube`) |
+| `images` | standalone images, plus legacy note images (new notes prefer `note.assets`) |
 | `channels` | YouTube channel records |
 | `desks` | Infinite-canvas layout records |
 | `pdfAnnotations` | per-PDF annotation sidecar |
@@ -22,18 +22,18 @@ All content stores (`books`, `notes`, `videos`, `channels`, `desks`, `images`) u
 
 | Field | Role |
 |-------|------|
-| **`driveId`** | Permanent app-issued key, always `local:{store}:{uuid}` after v11. Never replaced on upload. |
+| **`driveId`** | Primary key. `local:{store}:{uuid}` until the first upload, then the Google file ID. |
 | **`driveFileId`** | Google Drive file id when the row exists on Drive; absent = local-only. Indexed for sync lookup. |
 
 Helpers: [`utils/driveRecordKey.js`](../utils/driveRecordKey.js) — `makeTempDriveId(store)`, `hasDriveCopy(record)`, `deskLayoutKey(driveId)`.
 
-Upload/sync sets `driveFileId` in place via `setItemDriveId` (local `driveId` unchanged). The owner index still publishes Google ids as `driveId` in `_infodepo_index.json` for backward compatibility.
+On first upload `setItemDriveId` re-keys the row to the Google ID, repoints desk layouts, and returns the new key as `newDriveId`. Code that keeps working with the record must use that key. Always look records up by `driveFileId`, never by name.
 
 ## Common fields (content records)
 
 ```js
 {
-  driveId,            // primary key (local:…)
+  driveId,            // primary key (local:… or Google file ID)
   driveFileId,        // Google Drive file id (optional)
   name,
   data,               // Blob | null
@@ -47,15 +47,20 @@ Upload/sync sets `driveFileId` in place via `setItemDriveId` (local `driveId` un
   ownerEmail,
   coverImage,
   coverImageDriveId,
+  // sync state, never uploaded
+  metaDirtyAt,        // tags/sharing/cover edited here (null = clean)
+  pendingDriveFileId, // ID reserved for an upload that has not finished
+  pendingCoverDriveId,
+  driveMissing,       // the file was removed directly in Drive
 }
 ```
 
-**Standalone images** (`type.startsWith('image/')`) live in `books`. The Library filter key `'images'` matches them independently of `'books'`.
+**Standalone images** (`type.startsWith('image/')`) live in `images`. The Library filter key `'images'` matches them independently of `'books'`.
 
 Additional fields:
 
 - `notes`: `assets[]`, optional `driveFolderId`
-- `images` (legacy): `noteDriveId`
+- `images`: `noteDriveId` (legacy note images only)
 - `channels`: `channelId` (unique index), `handle`, `videos[]`, etc.
 - `desks`: `layout`, `connections`, `textItems`, `sections`, etc.
 
@@ -76,11 +81,11 @@ Layout values: `{ x, y, driveFileId? }`. The optional `driveFileId` enables cros
 - `driveFileId` index on all content stores (v11)
 - `channelId` unique index on `channels`
 - `noteDriveId` index on legacy `images`
-- `pdfAnnotations`: keyPath `sidecarKey` = `` `${idbStore}:${itemDriveId}` `` (uses local `driveId`)
+- `pdfAnnotations`: keyPath `sidecarKey` = `` `${idbStore}:${itemDriveId}` `` (uses `driveId`, moved when the PDF is re-keyed)
 
 ## Readers
 
-Standalone EPUB/PDF tabs use `?driveId=…&store=books` with the **local** `driveId`. Lazy download fetches blob via `driveFileId` when `data` is null.
+Standalone EPUB/PDF tabs use `?driveId=…&store=books` with the row's `driveId`. Lazy download fetches blob via `driveFileId` when `data` is null.
 
 ## Schema history
 

@@ -38,24 +38,13 @@ Drive folder ID is runtime state stored in localStorage (`infodepo_drive_folder_
 
 ## Backup and pull
 
-### Backup (`backupAllToGDrive`)
-
-- uploads new local content
-- patches existing `driveId` files when local is newer
-- persists `driveId` + Drive `modifiedTime`
-
-### Pull (`syncDriveToLocal`)
-
-- lists owner folder files
-- downloads supported content
-- upserts by `driveId`/name
-- skips unchanged records based on timestamps
+Only changed content is transferred, matched by Google file ID. See [drive-synchronization.md](drive-synchronization.md).
 
 ## Sharing-related Drive files
 
 ### `_infodepo_index.json`
 
-- written by owner to linked folder
+- patched by the owner's devices in the linked folder
 - includes item metadata and `sharedWith`
 - consumed by peer/viewer sync for discovery
 

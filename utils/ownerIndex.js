@@ -3,125 +3,96 @@
  * Receivers fetch this to discover which files are shared with them.
  */
 import { fetchGoogleApisGet } from './googleApisFetch.js';
-
-// Serialize all index writes so concurrent callers don't clobber each other's entries.
-let _indexWriteChain = Promise.resolve();
-function withIndexMutex(fn) {
-  const next = _indexWriteChain.then(fn, fn);
-  _indexWriteChain = next.catch(() => {}); // keep chain alive on errors
-  return next;
-}
+import { driveDownloadText, driveGetJson, driveSaveFile, withLock } from './driveClient.js';
+import { googleIdOf, timeMs } from './syncRecords.js';
 
 const INDEX_FILENAME = '_infodepo_index.json';
+const MAX_TOMBSTONES = 1000;
+
+const indexFileIds = new Map(); // folderId → Drive file id, so each sync skips the name lookup
 
 /**
- * Write (create or update) the owner's _infodepo_index.json in the linked folder.
- * Lists every item/channel that has a driveId, along with its sharedWith list.
+ * Read my own index. Unlike `fetchOwnerIndex` this throws when Drive cannot be read, so an
+ * outage is never mistaken for "no index yet" and used to overwrite a good one.
+ * @returns {{ fileId: string, index: object|null }}
  */
-async function uploadIndexPayload(payload, { accessToken, folderId }) {
-  const existingId = await findIndexFileId(accessToken, folderId);
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-  const form = new FormData();
-  if (existingId) {
-    form.append('metadata', new Blob([JSON.stringify({ mimeType: 'application/json' })], { type: 'application/json' }));
-    form.append('file', blob);
-    const res = await fetch(
-      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingId)}?uploadType=multipart&fields=id`,
-      { method: 'PATCH', headers: { Authorization: `Bearer ${accessToken}` }, body: form }
-    );
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`Index PATCH failed: ${err.error?.message || res.statusText}`);
-    }
-  } else {
-    const metadata = { name: INDEX_FILENAME, mimeType: 'application/json', parents: [folderId] };
-    form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
-    form.append('file', blob);
-    const res = await fetch(
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
-      { method: 'POST', headers: { Authorization: `Bearer ${accessToken}` }, body: form }
-    );
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(`Index POST failed: ${err.error?.message || res.statusText}`);
-    }
+export async function loadOwnIndex({ accessToken, folderId }) {
+  const read = async (fileId) => {
+    const text = await driveDownloadText(accessToken, fileId);
+    try { return { fileId, index: JSON.parse(text) }; } catch { return { fileId, index: null }; }
+  };
+  const cached = indexFileIds.get(folderId);
+  if (cached) {
+    try { return await read(cached); } catch (err) { if (err.status !== 404) throw err; }
+    indexFileIds.delete(folderId);
   }
+  const q = encodeURIComponent(`name='${INDEX_FILENAME}' and '${folderId}' in parents and trashed=false`);
+  const data = await driveGetJson(accessToken, `/drive/v3/files?q=${q}&fields=${encodeURIComponent('files(id)')}&orderBy=modifiedTime%20desc`);
+  const fileId = data.files?.[0]?.id || '';
+  if (!fileId) return { fileId: '', index: null };
+  indexFileIds.set(folderId, fileId);
+  return read(fileId);
 }
 
-export function writeOwnerIndex(args) {
-  return withIndexMutex(() => _writeOwnerIndex(args));
-}
-
-async function _writeOwnerIndex({ accessToken, folderId, ownerEmail, items, channels, desks }) {
-  const entries = [];
-  for (const item of items || []) {
-    const did = String(item.driveFileId || '').trim();
-    if (!did) continue;
-    entries.push({
-      driveId: did,
-      name: item.name,
-      type: item.type,
-      modifiedTime: item.modifiedTime instanceof Date ? item.modifiedTime.toISOString() : String(item.modifiedTime || ''),
-      sharedWith: Array.isArray(item.sharedWith) ? item.sharedWith : [],
-      tags: Array.isArray(item.tags) ? item.tags : [],
-      ...(item.coverImageDriveId ? { coverImageDriveId: item.coverImageDriveId } : {}),
-      ...(item.driveFolderId ? { driveFolderId: item.driveFolderId } : {}),
-    });
-  }
-  for (const ch of channels || []) {
-    const did = String(ch.driveFileId || '').trim();
-    if (!did) continue;
-    entries.push({
-      driveId: did,
-      name: ch.name,
-      type: 'infodepo-channel',
-      modifiedTime: ch.modifiedTime instanceof Date ? ch.modifiedTime.toISOString() : String(ch.modifiedTime || ''),
-      sharedWith: Array.isArray(ch.sharedWith) ? ch.sharedWith : [],
-      tags: Array.isArray(ch.tags) ? ch.tags : [],
-    });
-  }
-  for (const dk of desks || []) {
-    const did = String(dk.driveFileId || '').trim();
-    if (!did) continue;
-    entries.push({
-      driveId: did,
-      name: dk.name,
-      type: 'infodepo-desk',
-      modifiedTime: dk.modifiedTime instanceof Date ? dk.modifiedTime.toISOString() : String(dk.modifiedTime || ''),
-      sharedWith: Array.isArray(dk.sharedWith) ? dk.sharedWith : [],
-      tags: Array.isArray(dk.tags) ? dk.tags : [],
-    });
-  }
-  await uploadIndexPayload(
-    { updatedAt: new Date().toISOString(), ownerEmail: ownerEmail || '', items: entries },
-    { accessToken, folderId }
-  );
+/** Index row for a local record that exists on Drive. */
+export function buildIndexEntry(record, storeName) {
+  const type = storeName === 'channels' ? 'infodepo-channel' : storeName === 'desks' ? 'infodepo-desk' : record.type;
+  const mt = record.modifiedTime;
+  return {
+    driveId: googleIdOf(record),
+    name: record.name,
+    type,
+    modifiedTime: mt instanceof Date ? mt.toISOString() : String(mt || ''),
+    sharedWith: Array.isArray(record.sharedWith) ? record.sharedWith : [],
+    tags: Array.isArray(record.tags) ? record.tags : [],
+    ...(record.size ? { size: record.size } : {}),
+    ...(record.coverImageDriveId ? { coverImageDriveId: record.coverImageDriveId } : {}),
+    ...(record.driveFolderId ? { driveFolderId: record.driveFolderId } : {}),
+  };
 }
 
 /**
- * Patches a single entry in the Drive index without rewriting the full file.
- * Fetches the current index, updates or inserts the entry, then re-uploads.
- * Used after per-edit desk backup so the index stays current between full syncs.
+ * Apply changes to the index on Drive without touching any other entry, so one device can
+ * never drop rows another device added.
+ *
+ * @param {object[]} upserts - entries from `buildIndexEntry` (merged over the existing entry)
+ * @param {string[]} deletes - user deletions; leaves a tombstone so other devices delete too
+ * @param {string[]} drops   - stale entries to forget, without a tombstone
+ * @returns {Promise<{ fileId: string, index: object|null }>} the index as it now stands
  */
-export function updateOwnerIndexEntry(driveId, updatedFields, options) {
-  return withIndexMutex(() => _updateOwnerIndexEntry(driveId, updatedFields, options));
-}
+export function patchOwnerIndex({ accessToken, folderId, ownerEmail, upserts = [], deletes = [], drops = [] }) {
+  return withLock(`index:${folderId}`, async () => {
+    const { fileId, index } = await loadOwnIndex({ accessToken, folderId });
+    if (!fileId && !upserts.length) return { fileId, index };
+    const entries = new Map((index?.items || []).map((e) => [String(e.driveId || '').trim(), e]));
+    const tombstones = new Map((index?.deleted || []).map((t) => [t.driveId, t]));
+    const deletedAt = new Date().toISOString();
+    for (const id of drops) entries.delete(id);
+    for (const id of deletes) { entries.delete(id); tombstones.set(id, { driveId: id, deletedAt }); }
+    for (const e of upserts) {
+      const prev = entries.get(e.driveId);
+      // A tag edit on a device that has not pulled the latest content must not turn the clock back.
+      const keepTime = prev && (timeMs(prev.modifiedTime) ?? 0) > (timeMs(e.modifiedTime) ?? 0);
+      entries.set(e.driveId, { ...prev, ...e, ...(keepTime ? { modifiedTime: prev.modifiedTime } : {}) });
+      tombstones.delete(e.driveId);
+    }
 
-async function _updateOwnerIndexEntry(driveId, updatedFields, { accessToken, folderId, ownerEmail }) {
-  const current = await fetchOwnerIndex({ accessToken, folderId, expectedOwnerEmail: ownerEmail });
-  if (!current) return;
-  const did = String(driveId || '').trim();
-  const entries = Array.isArray(current.items) ? [...current.items] : [];
-  const idx = entries.findIndex(e => String(e.driveId || '').trim() === did);
-  if (idx >= 0) {
-    entries[idx] = { ...entries[idx], ...updatedFields };
-  } else {
-    entries.push({ driveId: did, ...updatedFields });
-  }
-  await uploadIndexPayload(
-    { updatedAt: new Date().toISOString(), ownerEmail: ownerEmail || current.ownerEmail || '', items: entries },
-    { accessToken, folderId }
-  );
+    const items = [...entries.values()];
+    const deleted = [...tombstones.values()].slice(-MAX_TOMBSTONES);
+    if (index && JSON.stringify([items, deleted]) === JSON.stringify([index.items || [], index.deleted || []])) {
+      return { fileId, index };
+    }
+    const next = { updatedAt: deletedAt, ownerEmail: ownerEmail || index?.ownerEmail || '', items, deleted };
+    const saved = await driveSaveFile(accessToken, {
+      fileId,
+      name: INDEX_FILENAME,
+      mimeType: 'application/json',
+      blob: new Blob([JSON.stringify(next)], { type: 'application/json' }),
+      parentId: folderId,
+    });
+    indexFileIds.set(folderId, saved.id);
+    return { fileId: saved.id, index: next };
+  });
 }
 
 /**
@@ -177,7 +148,7 @@ async function findIndexFileByFolder(accessToken, folderId) {
   const q = encodeURIComponent(`name='${INDEX_FILENAME}' and '${folderId}' in parents and trashed=false`);
   const f = encodeURIComponent('files(id)');
   const res = await fetchGoogleApisGet(
-    `/drive/v3/files?q=${q}&fields=${f}`,
+    `/drive/v3/files?q=${q}&fields=${f}&orderBy=modifiedTime%20desc`,
     { headers: { Authorization: `Bearer ${accessToken}` } }
   );
   if (!res.ok) return null;
@@ -197,29 +168,29 @@ async function listSharedIndexCandidates(accessToken) {
   return (data.files || []).map((file) => file.id).filter(Boolean);
 }
 
-async function findIndexFileId(accessToken, folderId) {
-  return findIndexFileByFolder(accessToken, folderId);
-}
-
 /** Return the Drive file ID of the index file if it exists, or null. */
 export async function getIndexFileId(accessToken, folderId) {
-  return findIndexFileId(accessToken, folderId);
+  return indexFileIds.get(folderId) || findIndexFileByFolder(accessToken, folderId);
 }
 
 /**
  * Grant reader access on the owner's index file to every email in `recipients`.
- * Called after writeOwnerIndex so viewers can discover the index via the
+ * Called after the index is updated so viewers can discover the index via the
  * sharedWithMe fallback in fetchOwnerIndex even when they can't list the folder.
- * Idempotent — already-granted permissions are silently skipped.
+ * Grants made from this browser are remembered, so an unchanged recipient list costs no requests.
  */
 export async function shareIndexWithRecipients(accessToken, folderId, recipients) {
   const emails = [...new Set(
     (recipients || []).map(e => String(e || '').trim().toLowerCase()).filter(Boolean)
   )];
   if (!emails.length) return;
-  const fileId = await findIndexFileId(accessToken, folderId);
+  const fileId = await getIndexFileId(accessToken, folderId);
   if (!fileId) return;
+  const key = `infodepo_index_grants:${fileId}`;
+  let granted;
+  try { granted = new Set(JSON.parse(localStorage.getItem(key) || '[]')); } catch { granted = new Set(); }
   for (const email of emails) {
+    if (granted.has(email)) continue;
     try {
       const res = await fetch(
         `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions?sendNotificationEmail=false&fields=id`,
@@ -234,10 +205,13 @@ export async function shareIndexWithRecipients(accessToken, folderId, recipients
         const msg = err.error?.message || '';
         if (!/already|duplicate/i.test(msg)) {
           console.warn('[ownerIndex] shareIndexWithRecipients: grant failed for', email, msg);
+          continue;
         }
       }
+      granted.add(email);
     } catch (err) {
       console.warn('[ownerIndex] shareIndexWithRecipients: error for', email, err?.message);
     }
   }
+  try { localStorage.setItem(key, JSON.stringify(emails.filter((e) => granted.has(e)))); } catch { /* granted again next time */ }
 }

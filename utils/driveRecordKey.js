@@ -1,3 +1,5 @@
+import { isContentDirty } from './syncRecords.js';
+
 /**
  * driveId values: Google Drive file IDs (opaque) or app-issued temp keys (local:…).
  * Temp keys never collide with Drive IDs — Google never issues IDs starting with "local:".
@@ -36,14 +38,11 @@ export function hasDriveCopy(record) {
 }
 
 /**
- * Drive sync state for display: 'local' (never uploaded), 'pending' (local edits
- * newer than the last known Drive revision), or 'synced'. Mirrors the newer-check
- * used by itemNeedsBackupUpload in utils/driveSync.js, but doesn't require a loaded blob.
+ * Drive sync state for display: 'local' (not on Drive), 'pending' (content, tags, sharing or
+ * cover edited since the last sync), or 'synced'.
  */
 export function getDriveSyncStatus(record) {
-  if (!hasDriveCopy(record)) return 'local';
-  const lm = record?.localModifiedAt != null ? new Date(record.localModifiedAt).getTime() : NaN;
-  const mt = record?.modifiedTime != null ? new Date(record.modifiedTime).getTime() : NaN;
-  if (!Number.isNaN(lm) && !Number.isNaN(mt) && lm > mt) return 'pending';
-  return 'synced';
+  if (!hasDriveCopy(record) || record.driveMissing) return 'local';
+  const coverPending = Boolean(record.coverImage?.data) && !record.coverImageDriveId && record.idbStore;
+  return isContentDirty(record) || record.metaDirtyAt || coverPending ? 'pending' : 'synced';
 }

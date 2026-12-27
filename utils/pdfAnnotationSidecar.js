@@ -1,3 +1,5 @@
+import { timeMs } from './syncRecords.js';
+
 /**
  * PDF annotation sidecar: JSON synced to Drive separately from the PDF bytes.
  * Drive file name: `${pdfFileName}.infodepo-annotations.json`
@@ -48,16 +50,6 @@ export function parsePdfAnnotationSidecarText(text) {
     /* ignore */
   }
   return null;
-}
-
-export function timeMs(t) {
-  if (t == null) return null;
-  if (t instanceof Date) {
-    const x = t.getTime();
-    return Number.isNaN(x) ? null : x;
-  }
-  const ms = new Date(t).getTime();
-  return Number.isNaN(ms) ? null : ms;
 }
 
 /** True when local sidecar edits should be uploaded to Drive. */

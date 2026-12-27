@@ -2,7 +2,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { INFO_DEPO_DB_NAME as DB_NAME, INFO_DEPO_DB_VERSION as DB_VERSION } from '../utils/infodepoDb.js';
 import { normalizeTagsList } from '../utils/tagUtils.js';
-import { parsePdfAnnotationSidecarText, pdfAnnotationSidecarNeedsBackup, timeMs as sidecarTimeMs } from '../utils/pdfAnnotationSidecar.js';
+import { parsePdfAnnotationSidecarText } from '../utils/pdfAnnotationSidecar.js';
 import { getSyncSettings } from '../utils/syncSettings.js';
 import {
   migrateDeskLayoutKeysForV10,
@@ -11,6 +11,8 @@ import {
 } from '../utils/deskEntryKeys.js';
 import { makeTempDriveId, migrationTempDriveId, deskLayoutKey, isTempDriveId } from '../utils/driveRecordKey.js';
 import { mergeDesk } from '../utils/deskMerge.js';
+import { editTime, googleIdOf, isContentDirty, normalizeEmails, sameList, stripLocalFields, timeMs } from '../utils/syncRecords.js';
+import { clearSyncCursors } from '../utils/driveChanges.js';
 
 const BOOKS_STORE    = 'books';
 const NOTES_STORE    = 'notes';
@@ -114,6 +116,37 @@ const getRecordByDriveFileId = (db, driveFileId, stores) => {
     tryNext();
   });
 };
+
+const LIBRARY_ITEM_STORES = [BOOKS_STORE, NOTES_STORE, VIDEOS_STORE, IMAGES_STORE];
+
+/** Row for a Google file id: linked rows first, then rows keyed directly by that id. */
+const findByGoogleId = async (db, googleId, stores) =>
+  (await getRecordByDriveFileId(db, googleId, stores)) || getRecordByDriveId(db, googleId, stores);
+
+/**
+ * Read-modify-write one row in a single transaction, so an edit made between the read and the
+ * write cannot be lost. `change(existing)` returns the row to store, or null to leave it alone.
+ * Resolves to the stored row, or null when nothing was written.
+ */
+const updateRow = (db, storeName, driveId, change) => new Promise((resolve, reject) => {
+  let tx;
+  try { tx = db.transaction(storeName, 'readwrite'); } catch (err) { reject(err); return; }
+  const os = tx.objectStore(storeName);
+  let result = null;
+  const req = os.get(driveId);
+  req.onsuccess = () => {
+    try {
+      result = change(req.result) || null;
+      if (result) {
+        if (req.result && result.driveId !== driveId) os.delete(driveId);
+        os.put(result);
+      }
+    } catch (err) { tx.abort(); reject(err); }
+  };
+  tx.oncomplete = () => resolve(result);
+  tx.onerror = () => reject(tx.error);
+  tx.onabort = () => reject(tx.error);
+});
 
 /** Find a row by primary key `driveId`, trying the hinted store then other content stores. */
 const getRecordByDriveId = (db, driveId, stores) => {
@@ -673,6 +706,7 @@ export const useIndexedDB = () => {
         modifiedTime: now,
         localModifiedAt: now,
         lastVisitedAt: now,
+        metaDirtyAt: null,
         tags: [],
         sharedWith: [],
         ownerEmail: String(ownerEmail || '').trim().toLowerCase(),
@@ -711,7 +745,7 @@ export const useIndexedDB = () => {
             type: nextType,
             data: content,
             size,
-            localModifiedAt: new Date(),
+            localModifiedAt: editTime(existing),
             tags: Array.isArray(existing.tags) ? existing.tags : [],
           });
           putRequest.onsuccess = () => { loadItems('updateItem'); resolve(); };
@@ -737,7 +771,7 @@ export const useIndexedDB = () => {
         const idx = assets.findIndex(a => a.name === name);
         const asset = { name, data, type, driveId: makeTempDriveId('note-asset') };
         if (idx >= 0) assets[idx] = asset; else assets.push(asset);
-        const putReq = os.put({ ...note, assets, localModifiedAt: new Date() });
+        const putReq = os.put({ ...note, assets, localModifiedAt: editTime(note) });
         putReq.onsuccess = (e) => resolve(e.target.result);
         putReq.onerror   = (e) => reject(e.target.error);
       };
@@ -770,8 +804,10 @@ export const useIndexedDB = () => {
         const putReq = os.put({
           ...note,
           coverImage,
+          // The cover is its own Drive file: the item's content is unchanged, so it is not marked dirty.
           coverImageDriveId: null,
-          localModifiedAt: new Date(),
+          pendingCoverDriveId: undefined,
+          replacedCoverDriveId: note.coverImageDriveId || note.replacedCoverDriveId,
         });
         putReq.onsuccess = () => {
           if (store === DESKS_STORE) loadDesks('setNoteCoverImage');
@@ -819,60 +855,8 @@ export const useIndexedDB = () => {
     });
   }, [db]);
 
-  // Flatten assets from all notes' assets arrays (new storage).
-  const getAllImages = useCallback(() => {
-    if (!db) return Promise.resolve([]);
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(NOTES_STORE, 'readonly');
-      const req = tx.objectStore(NOTES_STORE).getAll();
-      req.onsuccess = (e) => {
-        const all = [];
-        for (const note of e.target.result) {
-          if (Array.isArray(note.assets)) {
-            all.push(...note.assets.map(a => ({ ...a, noteDriveId: note.driveId })));
-          }
-        }
-        resolve(all);
-      };
-      req.onerror = (e) => reject(e.target.error);
-    });
-  }, [db]);
 
-  const getImageByDriveId = useCallback((driveId) => {
-    if (!db || !driveId) return Promise.resolve(undefined);
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(NOTES_STORE, 'readonly');
-      const req = tx.objectStore(NOTES_STORE).getAll();
-      req.onsuccess = (e) => {
-        for (const note of e.target.result) {
-          if (Array.isArray(note.assets)) {
-            const found = note.assets.find(a => a.driveId === driveId);
-            if (found) { resolve({ ...found, noteDriveId: note.driveId }); return; }
-          }
-        }
-        resolve(undefined);
-      };
-      req.onerror = (e) => reject(e.target.error);
-    });
-  }, [db]);
 
-  const getImageByName = useCallback((name) => {
-    if (!db) return Promise.resolve(undefined);
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(NOTES_STORE, 'readonly');
-      const req = tx.objectStore(NOTES_STORE).getAll();
-      req.onsuccess = (e) => {
-        for (const note of e.target.result) {
-          if (Array.isArray(note.assets)) {
-            const found = note.assets.find(a => a.name === name);
-            if (found) { resolve({ ...found, noteDriveId: note.driveId }); return; }
-          }
-        }
-        resolve(undefined);
-      };
-      req.onerror = (e) => reject(e.target.error);
-    });
-  }, [db]);
 
   // Update or insert an asset inside the parent note's assets array.
   const upsertDriveImage = useCallback(async (driveFile, blob, noteDriveId) => {
@@ -919,7 +903,7 @@ export const useIndexedDB = () => {
         if (!note) { resolve(); return; }
         const assets = Array.isArray(note.assets) ? note.assets.map(a => {
           const match = (assetDriveIds || []).find(ad => ad.name === a.name);
-          return match ? { ...a, driveId: match.driveId } : a;
+          return match ? { ...a, driveId: match.driveId, ...(match.modifiedTime ? { modifiedTime: match.modifiedTime } : {}) } : a;
         }) : [];
         const putReq = os.put({ ...note, driveFolderId: folderId, assets });
         putReq.onsuccess = () => { if (!silent) loadItems('setNoteFolderData'); resolve(); };
@@ -929,15 +913,6 @@ export const useIndexedDB = () => {
     });
   }, [db, loadItems]);
 
-  const getNotes = useCallback(() => {
-    if (!db) return Promise.resolve([]);
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(NOTES_STORE, 'readonly');
-      const req = tx.objectStore(NOTES_STORE).getAll();
-      req.onsuccess = (e) => resolve(e.target.result);
-      req.onerror   = (e) => reject(e.target.error);
-    });
-  }, [db]);
 
   const deleteImagesForNote = useCallback((noteDriveId) => {
     if (!db) return Promise.resolve();
@@ -990,6 +965,7 @@ export const useIndexedDB = () => {
 
   const clearAll = useCallback(() => {
     if (!db) return;
+    clearSyncCursors(); // an empty library must list the whole Drive folder again
     // Close the active connection so the delete request isn't blocked.
     db.close();
     const req = indexedDB.deleteDatabase(DB_NAME);
@@ -1014,7 +990,6 @@ export const useIndexedDB = () => {
     if (!trimmedFileId) return Promise.reject(new Error('Google Drive file id required'));
 
     const mt = syncMeta?.modifiedTime != null ? new Date(syncMeta.modifiedTime) : undefined;
-    const metaPatch = mt ? { modifiedTime: mt, localModifiedAt: mt } : {};
     const shouldPromote = isTempDriveId(trimmedLocal) && trimmedFileId !== trimmedLocal;
 
     const patchDesks = (oldKey, newKey) => new Promise((resolve) => {
@@ -1051,7 +1026,10 @@ export const useIndexedDB = () => {
             return c;
           });
 
-          if (changed) toPut.push({ ...desk, layout, connections: newConns });
+          if (!changed) continue;
+          // A new key is a content change other devices need; adding a file id to an entry is not.
+          const rekeyed = newKey !== oldKey ? { dirty: true, rev: (desk.rev || 0) + 1, localModifiedAt: editTime(desk) } : {};
+          toPut.push({ ...desk, layout, connections: newConns, ...rekeyed });
         }
         if (!toPut.length) { resolve(false); return; }
         let left = toPut.length;
@@ -1100,42 +1078,31 @@ export const useIndexedDB = () => {
       .then((found) => {
         if (!found) return Promise.reject(new Error('Record not found'));
         const actualStore = found.store;
-        const existing = found.record;
 
         const oldLayoutKey = deskLayoutKey(trimmedLocal);
         const newDriveId = shouldPromote ? trimmedFileId : trimmedLocal;
         const newLayoutKey = deskLayoutKey(newDriveId);
 
-        const writeRecord = () => new Promise((resolve, reject) => {
-          let tx;
-          try { tx = db.transaction(actualStore, 'readwrite'); } catch (err) { reject(err); return; }
-          const os = tx.objectStore(actualStore);
-
-          if (shouldPromote) {
-            const checkExisting = os.get(newDriveId);
-            checkExisting.onsuccess = () => {
-              if (checkExisting.result) {
-                const delOld = os.delete(trimmedLocal);
-                delOld.onsuccess = () => resolve();
-                delOld.onerror = () => reject(delOld.error);
-                return;
-              }
-              const delReq = os.delete(trimmedLocal);
-              delReq.onsuccess = () => {
-                const newRecord = { ...existing, driveId: newDriveId, driveFileId: trimmedFileId, ...metaPatch };
-                const putReq = os.put(newRecord);
-                putReq.onsuccess = () => resolve();
-                putReq.onerror = () => reject(putReq.error);
-              };
-              delReq.onerror = () => reject(delReq.error);
-            };
-            checkExisting.onerror = () => reject(checkExisting.error);
-          } else {
-            const putReq = os.put({ ...existing, driveFileId: trimmedFileId, ...metaPatch });
-            putReq.onsuccess = () => resolve();
-            putReq.onerror = () => reject(putReq.error);
+        const uploadedAt = syncMeta?.uploadedLocalModifiedAt;
+        const link = (row) => {
+          if (!row) throw new Error('Record not found');
+          // Edited while the upload was running: Drive has the older text, so stay dirty.
+          const editedSince = mt && uploadedAt !== undefined && (timeMs(row.localModifiedAt) ?? 0) > (timeMs(uploadedAt) ?? 0);
+          return {
+            ...row,
+            driveId: newDriveId,
+            driveFileId: trimmedFileId,
+            ...(mt ? { modifiedTime: mt, localModifiedAt: editedSince ? new Date(Math.max(timeMs(row.localModifiedAt), mt.getTime() + 1)) : mt } : {}),
+            pendingDriveFileId: undefined,
+            driveMissing: undefined,
+          };
+        };
+        const writeRecord = async () => {
+          if (shouldPromote && (await getRecordByDriveId(db, newDriveId, [actualStore]))) {
+            throw new Error(`Another record is already linked to Drive file ${newDriveId}`);
           }
-        });
+          await updateRow(db, actualStore, trimmedLocal, link);
+        };
 
         return writeRecord()
           .then(() => patchDesks(oldLayoutKey, newLayoutKey))
@@ -1153,208 +1120,69 @@ export const useIndexedDB = () => {
 
   // --- Drive sync operations (books + notes stores) ---
 
-  const getBookByDriveId = useCallback((driveId) => {
-    if (!db || !driveId) return Promise.resolve(undefined);
-    return new Promise((resolve, reject) => {
-      let tx;
-      try { tx = db.transaction([BOOKS_STORE, NOTES_STORE, VIDEOS_STORE], 'readonly'); }
-      catch { resolve(undefined); return; }
-      let pending = 3;
-      let bHit, nHit, vHit;
-      const finish = () => { pending--; if (pending === 0) resolve(bHit || nHit || vHit); };
-      const bReq = tx.objectStore(BOOKS_STORE).get(driveId);
-      bReq.onsuccess = () => { bHit = bReq.result; finish(); };
-      bReq.onerror   = (e) => reject(e.target.error);
-      const nReq = tx.objectStore(NOTES_STORE).get(driveId);
-      nReq.onsuccess = () => { nHit = nReq.result; finish(); };
-      nReq.onerror   = (e) => reject(e.target.error);
-      const vReq = tx.objectStore(VIDEOS_STORE).get(driveId);
-      vReq.onsuccess = () => { vHit = vReq.result; finish(); };
-      vReq.onerror   = (e) => reject(e.target.error);
-    });
-  }, [db]);
 
-  const deleteItemByDriveId = useCallback(async (driveId) => {
-    const normalizedDriveId = String(driveId || '').trim();
-    if (!normalizedDriveId) return false;
-    const existing = await getBookByDriveId(normalizedDriveId);
-    if (!existing) return false;
-    await deleteItem(existing.driveId, existing.type);
-    return true;
-  }, [getBookByDriveId, deleteItem]);
 
-  const deleteChannelByDriveId = useCallback((driveId) => {
-    const normalizedDriveId = String(driveId || '').trim();
-    if (!db || !normalizedDriveId) return Promise.resolve(false);
-    return new Promise((resolve, reject) => {
-      let tx;
-      try { tx = db.transaction(CHANNELS_STORE, 'readwrite'); }
-      catch { resolve(false); return; }
-      const os = tx.objectStore(CHANNELS_STORE);
-      const req = os.getAll();
-      req.onsuccess = () => {
-        const existing = (req.result || []).find((c) => String(c?.driveId || '').trim() === normalizedDriveId);
-        if (!existing) {
-          resolve(false);
-          return;
-        }
-        const delReq = os.delete(existing.driveId);
-        delReq.onsuccess = () => {
-          loadChannels('deleteChannelByDriveId');
-          resolve(true);
-        };
-        delReq.onerror = (e) => reject(e.target.error);
-      };
-      req.onerror = (e) => reject(e.target.error);
-    });
-  }, [db, loadChannels]);
 
-  const getLocalRecordsByOwnerEmail = useCallback((ownerEmail) => {
-    if (!db) return Promise.resolve({ items: [], channels: [], desks: [] });
-    const normalizedOwnerEmail = String(ownerEmail || '').trim().toLowerCase();
-    if (!normalizedOwnerEmail) return Promise.resolve({ items: [], channels: [], desks: [] });
-    return new Promise((resolve, reject) => {
-      let tx;
-      try {
-        tx = db.transaction([BOOKS_STORE, NOTES_STORE, VIDEOS_STORE, CHANNELS_STORE, DESKS_STORE], 'readonly');
-      } catch (err) {
-        reject(err);
-        return;
-      }
-      let books = [];
-      let notes = [];
-      let videos = [];
-      let channelsRows = [];
-      let desksRows = [];
-      let remaining = 5;
-      const finish = () => {
-        remaining--;
-        if (remaining > 0) return;
-        const byOwner = (row) =>
-          String(row?.ownerEmail || '').trim().toLowerCase() === normalizedOwnerEmail;
-        resolve({
-          items: [...books, ...notes, ...videos].filter(byOwner),
-          channels: channelsRows.filter(byOwner),
-          desks: desksRows.filter(byOwner),
-        });
-      };
-      const bReq = tx.objectStore(BOOKS_STORE).getAll();
-      bReq.onsuccess = (e) => { books = e.target.result || []; finish(); };
-      bReq.onerror = () => finish();
-      const nReq = tx.objectStore(NOTES_STORE).getAll();
-      nReq.onsuccess = (e) => { notes = e.target.result || []; finish(); };
-      nReq.onerror = () => finish();
-      const vReq = tx.objectStore(VIDEOS_STORE).getAll();
-      vReq.onsuccess = (e) => { videos = e.target.result || []; finish(); };
-      vReq.onerror = () => finish();
-      const cReq = tx.objectStore(CHANNELS_STORE).getAll();
-      cReq.onsuccess = (e) => { channelsRows = e.target.result || []; finish(); };
-      cReq.onerror = () => finish();
-      const dReq = tx.objectStore(DESKS_STORE).getAll();
-      dReq.onsuccess = (e) => { desksRows = e.target.result || []; finish(); };
-      dReq.onerror = () => finish();
-    });
-  }, [db]);
 
-  const getBookByName = useCallback((name) => {
-    if (!db) return Promise.resolve(undefined);
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction([BOOKS_STORE, NOTES_STORE, VIDEOS_STORE], 'readonly');
-      let pending = 3;
-      let booksList, notesList, videosList;
-      const finish = () => {
-        pending--;
-        if (pending > 0) return;
-        resolve(
-          (booksList && booksList.find((b) => b.name === name))
-          || (notesList && notesList.find((b) => b.name === name))
-          || (videosList && videosList.find((b) => b.name === name))
-        );
-      };
-      const bReq = tx.objectStore(BOOKS_STORE).getAll();
-      bReq.onsuccess = (e) => { booksList = e.target.result; finish(); };
-      bReq.onerror   = (e) => reject(e.target.error);
-      const nReq = tx.objectStore(NOTES_STORE).getAll();
-      nReq.onsuccess = (e) => { notesList = e.target.result; finish(); };
-      nReq.onerror   = (e) => reject(e.target.error);
-      const vReq = tx.objectStore(VIDEOS_STORE).getAll();
-      vReq.onsuccess = (e) => { videosList = e.target.result; finish(); };
-      vReq.onerror   = (e) => reject(e.target.error);
-    });
-  }, [db]);
 
   // assets (optional): array of { name, data, type, driveId } to embed in the note record.
   // driveFile may carry driveFolderId for note bundles synced from Drive subfolders.
   const getBookByDriveFileId = useCallback(async (driveFileId) => {
-    const found = await getRecordByDriveFileId(db, driveFileId, [BOOKS_STORE, NOTES_STORE, VIDEOS_STORE]);
+    const found = await findByGoogleId(db, driveFileId, LIBRARY_ITEM_STORES);
     return found?.record;
   }, [db]);
 
+  /**
+   * Store a file pulled from Drive. Rows are matched by Google file id only: two files with the
+   * same name are two items. `blob` null means metadata only (downloaded when opened).
+   */
   const upsertDriveBook = useCallback(async (driveFile, blob, assets, { silent = false } = {}) => {
-    if (!db) return Promise.reject(new Error('Database not initialized'));
-    if (driveFile.name === '_infodepo_index.json') return Promise.resolve('skipped');
+    if (!db) throw new Error('Database not initialized');
     const googleId = String(driveFile.driveId || '').trim();
-    let existing = googleId ? await getBookByDriveFileId(googleId) : undefined;
-    if (!existing) existing = await getBookByName(driveFile.name);
-
-    const targetStore = existing
-      ? storeForType(existing.type)
-      : driveFile.mimeType === 'text/markdown'        ? NOTES_STORE
-      : driveFile.mimeType === 'application/x-youtube' ? VIDEOS_STORE
-      : BOOKS_STORE;
-
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(targetStore, 'readwrite');
-      const os = tx.objectStore(targetStore);
-
-      if (existing) {
-        const mt = driveFile.modifiedTime ? new Date(driveFile.modifiedTime) : new Date();
-        const nextSharedWith = Array.isArray(driveFile.sharedWith)
-          ? driveFile.sharedWith.map((e) => String(e || '').trim().toLowerCase()).filter(Boolean)
-          : null;
-        const updated = {
-          ...existing,
-          driveFileId: googleId || existing.driveFileId,
-          modifiedTime: mt,
-          localModifiedAt: mt,
-          data: blob !== null ? blob : (existing.data ?? null),
-          size: blob !== null ? blob.size : (existing.size ?? driveFile.size ?? 0),
-          tags: Array.isArray(existing.tags) ? existing.tags : [],
-          sharedWith: nextSharedWith ?? (Array.isArray(existing.sharedWith) ? existing.sharedWith : []),
-          ...(driveFile.ownerEmail ? { ownerEmail: driveFile.ownerEmail } : {}),
-          ...(driveFile.driveFolderId ? { driveFolderId: driveFile.driveFolderId } : {}),
-          ...(Array.isArray(assets) ? { assets } : {}),
-          ...(driveFile.coverImageDriveId ? { coverImageDriveId: driveFile.coverImageDriveId } : {}),
+    if (!googleId || driveFile.name === '_infodepo_index.json') return 'skipped';
+    const found = await findByGoogleId(db, googleId, LIBRARY_ITEM_STORES);
+    const mt = driveFile.modifiedTime ? new Date(driveFile.modifiedTime) : new Date();
+    const fromDrive = {
+      driveFileId: googleId,
+      driveMissing: undefined,
+      ...(Array.isArray(driveFile.sharedWith) ? { sharedWith: normalizeEmails(driveFile.sharedWith) } : {}),
+      ...(driveFile.ownerEmail ? { ownerEmail: driveFile.ownerEmail } : {}),
+      ...(driveFile.driveFolderId ? { driveFolderId: driveFile.driveFolderId } : {}),
+      ...(Array.isArray(assets) ? { assets } : {}),
+    };
+    let action = 'updated';
+    if (found) {
+      const stored = await updateRow(db, found.store, found.record.driveId, (row) => {
+        if (!row) return null;
+        if (isContentDirty(row) && timeMs(row.localModifiedAt) > mt.getTime()) return null; // edited here since
+        if (row.metaDirtyAt) delete fromDrive.sharedWith;
+        const contentChanged = mt.getTime() > (timeMs(row.modifiedTime) ?? 0);
+        // Without a new blob an older copy must not be kept as if it were current.
+        const data = blob ?? (contentChanged ? null : row.data ?? null);
+        return {
+          ...row, ...fromDrive,
+          name: driveFile.name || row.name,
+          modifiedTime: mt, localModifiedAt: mt,
+          data, size: data?.size ?? (driveFile.size || row.size || 0),
         };
-        const putRequest = os.put(updated);
-        putRequest.onsuccess = () => { if (!silent) loadItems('upsertDriveBook/updated'); resolve('updated'); };
-        putRequest.onerror   = (e) => reject(e.target.error);
-      } else {
-        const mtNew = driveFile.modifiedTime ? new Date(driveFile.modifiedTime) : new Date();
-        const nextSharedWith = Array.isArray(driveFile.sharedWith)
-          ? driveFile.sharedWith.map((e) => String(e || '').trim().toLowerCase()).filter(Boolean)
-          : [];
-        const record = {
-          name: driveFile.name, type: driveFile.mimeType,
-          data: blob ?? null,
-          size: blob?.size ?? (driveFile.size || 0),
-          driveId: googleId || makeTempDriveId(targetStore),
-          driveFileId: googleId || undefined,
-          modifiedTime: mtNew,
-          localModifiedAt: mtNew,
-          tags: Array.isArray(driveFile.tags) ? normalizeTagsList(driveFile.tags) : [],
-          sharedWith: nextSharedWith,
-          ownerEmail: driveFile.ownerEmail || '',
-          ...(driveFile.driveFolderId ? { driveFolderId: driveFile.driveFolderId } : {}),
-          ...(Array.isArray(assets) ? { assets } : {}),
-          ...(driveFile.coverImageDriveId ? { coverImageDriveId: driveFile.coverImageDriveId } : {}),
-        };
-        const addRequest = os.add(record);
-        addRequest.onsuccess = () => { if (!silent) loadItems('upsertDriveBook/added'); resolve('added'); };
-        addRequest.onerror   = (e) => reject(e.target.error);
-      }
-    });
-  }, [db, loadItems, getBookByDriveFileId, getBookByName]);
+      });
+      if (!stored) action = 'skipped';
+    } else {
+      action = 'added';
+      await updateRow(db, storeForType(driveFile.mimeType), googleId, () => ({
+        name: driveFile.name, type: driveFile.mimeType,
+        data: blob ?? null, size: blob?.size ?? (driveFile.size || 0),
+        driveId: googleId,
+        modifiedTime: mt, localModifiedAt: mt,
+        metaDirtyAt: null,
+        sharedWith: [], ownerEmail: '',
+        ...fromDrive,
+        tags: normalizeTagsList(driveFile.tags),
+      }));
+    }
+    if (!silent && action !== 'skipped') loadItems(`upsertDriveBook/${action}`);
+    return action;
+  }, [db, loadItems]);
 
   const updateBookBlob = useCallback(async (driveId, blob, storeName) => {
     if (!db) return Promise.reject(new Error('Database not initialized'));
@@ -1444,7 +1272,7 @@ export const useIndexedDB = () => {
       getReq.onsuccess = () => {
         const existing = getReq.result;
         if (!existing) { reject(new Error('Channel not found')); return; }
-        const putReq = os.put({ ...existing, ...data, localModifiedAt: new Date() });
+        const putReq = os.put({ ...existing, ...data, localModifiedAt: editTime(existing) });
         putReq.onsuccess = () => { loadChannels('updateChannel'); resolve(); };
         putReq.onerror = (e) => reject(e.target.error);
       };
@@ -1452,17 +1280,6 @@ export const useIndexedDB = () => {
     });
   }, [db, loadChannels]);
 
-  const getChannelByDriveId = useCallback((driveId) => {
-    if (!db || !driveId) return Promise.resolve(undefined);
-    return new Promise((resolve, reject) => {
-      let tx;
-      try { tx = db.transaction(CHANNELS_STORE, 'readonly'); }
-      catch { resolve(undefined); return; }
-      const req = tx.objectStore(CHANNELS_STORE).get(driveId);
-      req.onsuccess = (e) => resolve(e.target.result);
-      req.onerror = (e) => reject(e.target.error);
-    });
-  }, [db]);
 
   const getChannelByDriveFileId = useCallback(async (driveFileId) => {
     const found = await getRecordByDriveFileId(db, driveFileId, [CHANNELS_STORE]);
@@ -1472,6 +1289,7 @@ export const useIndexedDB = () => {
   const upsertDriveChannel = useCallback(async (driveFile, channelData, { silent = false } = {}) => {
     if (!db) return Promise.reject(new Error('Database not initialized'));
     const googleId = String(driveFile.driveId || '').trim();
+    channelData = stripLocalFields(channelData);
     let existing = googleId ? await getChannelByDriveFileId(googleId) : undefined;
     if (!existing) {
       // fall back to matching by channelId
@@ -1486,7 +1304,8 @@ export const useIndexedDB = () => {
       const tx = db.transaction(CHANNELS_STORE, 'readwrite');
       const os = tx.objectStore(CHANNELS_STORE);
       if (existing) {
-        const driveIsNewer = !existing.modifiedTime ||
+        // A local row not yet on Drive that matches by channelId adopts the Drive copy.
+        const driveIsNewer = !googleIdOf(existing) || !existing.modifiedTime ||
           new Date(driveFile.modifiedTime) > new Date(existing.modifiedTime);
         const nextSharedWith = Array.isArray(channelData.sharedWith)
           ? [...new Set(channelData.sharedWith.map((e) => String(e || '').trim().toLowerCase()).filter(Boolean))].sort()
@@ -1508,6 +1327,8 @@ export const useIndexedDB = () => {
             ? normalizeTagsList(channelData.tags)
             : (Array.isArray(existing.tags) ? existing.tags : []),
           driveFileId: googleId || existing.driveFileId,
+          driveMissing: undefined,
+          metaDirtyAt: existing.metaDirtyAt ?? null,
           modifiedTime: driveIsNewer ? mtCh : existing.modifiedTime,
           localModifiedAt: driveIsNewer ? mtCh : existing.localModifiedAt,
           ...(driveFile.ownerEmail ? { ownerEmail: driveFile.ownerEmail } : {}),
@@ -1528,6 +1349,7 @@ export const useIndexedDB = () => {
           driveFileId: googleId || undefined,
           modifiedTime: mtAdd,
           localModifiedAt: mtAdd,
+          metaDirtyAt: null,
           sharedWith: nextSharedWith,
         });
         putReq.onsuccess = () => { if (!silent) loadChannels('upsertDriveChannel/added'); resolve('added'); };
@@ -1573,7 +1395,7 @@ export const useIndexedDB = () => {
       req.onsuccess = () => {
         const existing = req.result;
         if (!existing) { reject(new Error('Desk not found')); return; }
-        const putReq = os.put({ ...existing, layout, localModifiedAt: new Date(), dirty: true, rev: (existing.rev || 0) + 1 });
+        const putReq = os.put({ ...existing, layout, localModifiedAt: editTime(existing), dirty: true, rev: (existing.rev || 0) + 1 });
         putReq.onsuccess = () => { loadDesks('setDeskLayout'); resolve(); };
         putReq.onerror = () => reject(putReq.error);
       };
@@ -1594,7 +1416,7 @@ export const useIndexedDB = () => {
         const putReq = os.put({
           ...existing,
           connections: Array.isArray(connections) ? connections : [],
-          localModifiedAt: new Date(),
+          localModifiedAt: editTime(existing),
           dirty: true,
           rev: (existing.rev || 0) + 1,
         });
@@ -1644,7 +1466,7 @@ export const useIndexedDB = () => {
         const putReq = os.put({
           ...existing,
           textItems: Array.isArray(textItems) ? textItems : [],
-          localModifiedAt: new Date(),
+          localModifiedAt: editTime(existing),
           dirty: true,
           rev: (existing.rev || 0) + 1,
         });
@@ -1668,7 +1490,7 @@ export const useIndexedDB = () => {
         const putReq = os.put({
           ...existing,
           sections: Array.isArray(sections) ? sections : [],
-          localModifiedAt: new Date(),
+          localModifiedAt: editTime(existing),
           dirty: true,
           rev: (existing.rev || 0) + 1,
         });
@@ -1679,111 +1501,171 @@ export const useIndexedDB = () => {
     });
   }, [db, loadDesks]);
 
-  const getDeskByDriveId = useCallback((driveId) => {
-    if (!db || !driveId) return Promise.resolve(undefined);
-    return new Promise((resolve, reject) => {
-      let tx;
-      try { tx = db.transaction(DESKS_STORE, 'readonly'); } catch { resolve(undefined); return; }
-      const req = tx.objectStore(DESKS_STORE).get(driveId);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = (e) => reject(e.target.error);
-    });
-  }, [db]);
 
-  const getDeskByDriveFileId = useCallback(async (driveFileId) => {
-    const found = await getRecordByDriveFileId(db, driveFileId, [DESKS_STORE]);
-    return found?.record;
-  }, [db]);
-
-  const upsertDriveDesk = useCallback(async (driveFile, deskData, { silent = false, mode = 'replace' } = {}) => {
-    if (!db) return Promise.reject(new Error('Database not initialized'));
+  /**
+   * Store a desk pulled from Drive. A desk with unsaved local edits is always 3-way merged,
+   * never replaced, and stays dirty so the merged result is uploaded.
+   */
+  const upsertDriveDesk = useCallback(async (driveFile, rawData, { silent = false, mode = 'replace' } = {}) => {
+    if (!db) throw new Error('Database not initialized');
     const googleId = String(driveFile.driveId || '').trim();
-    const existing = googleId ? await getDeskByDriveFileId(googleId) : undefined;
-
-    // merge mode: 3-way merge when a local copy exists
-    if (existing && mode === 'merge') {
-      return new Promise((resolve, reject) => {
-        let tx;
-        try { tx = db.transaction(DESKS_STORE, 'readwrite'); } catch (err) { reject(err); return; }
-        const os = tx.objectStore(DESKS_STORE);
-        const merged = mergeDesk(existing.baseSnapshot, existing, deskData);
-        const putReq = os.put({
-          ...existing,
-          ...merged,
-          driveFileId: googleId || existing.driveFileId,
-          modifiedTime: existing.modifiedTime,
-          localModifiedAt: new Date(),
-          dirty: true,
-          baseSnapshot: deskData,
-          ownerEmail: driveFile.ownerEmail || deskData.ownerEmail || existing.ownerEmail || '',
-        });
-        putReq.onsuccess = () => { if (!silent) loadDesks('upsertDriveDesk/merged'); resolve('merged'); };
-        putReq.onerror = (e) => reject(e.target.error);
+    if (!googleId) return 'skipped';
+    const deskData = stripLocalFields(rawData);
+    const ownerEmail = driveFile.ownerEmail || deskData.ownerEmail || '';
+    const mt = new Date(driveFile.modifiedTime);
+    const found = await findByGoogleId(db, googleId, [DESKS_STORE]);
+    let action = 'updated';
+    if (!found) {
+      action = 'added';
+      await updateRow(db, DESKS_STORE, googleId, () => ({
+        ...deskData,
+        driveId: googleId, driveFileId: googleId,
+        modifiedTime: mt, localModifiedAt: mt,
+        tags: Array.isArray(deskData.tags) ? deskData.tags : [],
+        sharedWith: normalizeEmails(deskData.sharedWith),
+        ownerEmail, dirty: false, metaDirtyAt: null, baseSnapshot: deskData,
+      }));
+    } else {
+      const stored = await updateRow(db, DESKS_STORE, found.record.driveId, (row) => {
+        if (!row) return null;
+        const meta = row.metaDirtyAt ? { sharedWith: row.sharedWith, tags: row.tags } : {};
+        const link = { driveId: row.driveId, driveFileId: googleId, driveMissing: undefined, ownerEmail: ownerEmail || row.ownerEmail || '' };
+        if (mode === 'merge' || row.dirty === true) {
+          action = 'merged';
+          const merged = mergeDesk(row.baseSnapshot, row, deskData);
+          return { ...row, ...merged, ...link, localModifiedAt: editTime(row), dirty: true, baseSnapshot: deskData };
+        }
+        const driveIsNewer = mt.getTime() > (timeMs(row.modifiedTime) ?? 0);
+        const sharedWithChanged = deskData.sharedWith && !sameList(normalizeEmails(row.sharedWith), normalizeEmails(deskData.sharedWith));
+        const ownerEmailChanged = Boolean(ownerEmail && ownerEmail !== row.ownerEmail);
+        if (!driveIsNewer && !sharedWithChanged && !ownerEmailChanged) return null;
+        const at = driveIsNewer ? mt : new Date(row.modifiedTime);
+        return {
+          ...row, ...deskData, ...meta, ...link,
+          modifiedTime: at, localModifiedAt: at, dirty: false,
+          baseSnapshot: driveIsNewer ? deskData : row.baseSnapshot,
+        };
       });
+      if (!stored) action = 'skipped';
     }
+    if (!silent && action !== 'skipped') loadDesks(`upsertDriveDesk/${action}`);
+    return action;
+  }, [db, loadDesks]);
 
-    return new Promise((resolve, reject) => {
-      let tx;
-      try { tx = db.transaction(DESKS_STORE, 'readwrite'); } catch (err) { reject(err); return; }
-      const os = tx.objectStore(DESKS_STORE);
-      const incomingOwnerEmail = driveFile.ownerEmail || deskData.ownerEmail || '';
-      if (existing) {
-        const driveIsNewer = !existing.modifiedTime || new Date(driveFile.modifiedTime) > new Date(existing.modifiedTime);
-        const norm = (arr) => [...new Set((arr || []).map((e) => String(e || '').trim().toLowerCase()).filter(Boolean))].sort().join(',');
-        const sharedWithChanged = norm(existing.sharedWith) !== norm(deskData.sharedWith);
-        const ownerEmailChanged = !!(incomingOwnerEmail && incomingOwnerEmail !== existing.ownerEmail);
-        if (!driveIsNewer && !sharedWithChanged && !ownerEmailChanged) { resolve('skipped'); return; }
-        const mt = driveIsNewer ? new Date(driveFile.modifiedTime) : new Date(existing.modifiedTime);
-        const putReq = os.put({
-          ...existing, ...deskData,
-          driveFileId: googleId || existing.driveFileId,
-          modifiedTime: mt,
-          localModifiedAt: mt,
-          dirty: false,
-          baseSnapshot: driveIsNewer ? deskData : existing.baseSnapshot,
-          ownerEmail: incomingOwnerEmail || existing.ownerEmail || '',
-        });
-        putReq.onsuccess = () => { if (!silent) loadDesks('upsertDriveDesk/updated'); resolve('updated'); };
-        putReq.onerror = (e) => reject(e.target.error);
-      } else {
-        const mt = new Date(driveFile.modifiedTime);
-        const putReq = os.put({
-          ...deskData,
-          driveId: googleId || makeTempDriveId(DESKS_STORE),
-          driveFileId: googleId || undefined,
-          modifiedTime: mt,
-          localModifiedAt: mt,
-          tags: Array.isArray(deskData.tags) ? deskData.tags : [],
-          sharedWith: Array.isArray(deskData.sharedWith) ? deskData.sharedWith : [],
-          ownerEmail: incomingOwnerEmail,
-          dirty: false,
-          baseSnapshot: deskData,
-        });
-        putReq.onsuccess = () => { if (!silent) loadDesks('upsertDriveDesk/added'); resolve('added'); };
-        putReq.onerror = (e) => reject(e.target.error);
-      }
-    });
-  }, [db, loadDesks, getDeskByDriveFileId]);
+  // --- Generic record access for the sync pipelines ---
 
-  const clearDeskDirty = useCallback((driveId, { baseSnapshot } = {}) => {
-    if (!db) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      let tx;
-      try { tx = db.transaction(DESKS_STORE, 'readwrite'); } catch (err) { reject(err); return; }
-      const os = tx.objectStore(DESKS_STORE);
-      const req = os.get(driveId);
-      req.onsuccess = () => {
-        const existing = req.result;
-        if (!existing) { resolve(); return; }
-        const update = { ...existing, dirty: false };
-        if (baseSnapshot !== undefined) update.baseSnapshot = baseSnapshot;
-        const putReq = os.put(update);
-        putReq.onsuccess = () => resolve();
-        putReq.onerror = () => reject(putReq.error);
-      };
+  const getRecord = useCallback(async (storeName, driveId) =>
+    (await getRecordByDriveId(db, driveId, [storeName]))?.record || null, [db]);
+
+  /** Every record as stored right now; React state can lag behind during a sync. */
+  const getSyncSnapshot = useCallback(async () => {
+    const readAll = (storeName) => new Promise((resolve, reject) => {
+      const req = db.transaction(storeName, 'readonly').objectStore(storeName).getAll();
+      req.onsuccess = () => resolve(req.result || []);
       req.onerror = () => reject(req.error);
     });
+    const [items, channelRows, deskRows] = await Promise.all([
+      Promise.all(LIBRARY_ITEM_STORES.map(async (idbStore) => (await readAll(idbStore)).map((r) => ({ ...r, idbStore })))),
+      readAll(CHANNELS_STORE),
+      readAll(DESKS_STORE),
+    ]);
+    return { items: items.flat(), channels: channelRows, desks: deskRows };
   }, [db]);
+
+  /**
+   * Apply many small updates. A patch with `when` is skipped if any listed field has changed,
+   * i.e. the user edited the record since the caller read it.
+   * @param {Array<{ storeName, driveId, patch, when? }>} patches
+   */
+  const patchRecords = useCallback(async (patches) => {
+    const byStore = new Map();
+    for (const p of patches || []) byStore.set(p.storeName, [...(byStore.get(p.storeName) || []), p]);
+    await Promise.all([...byStore].map(([storeName, list]) => new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      const os = tx.objectStore(storeName);
+      for (const { driveId, patch, when } of list) {
+        const req = os.get(driveId);
+        req.onsuccess = () => {
+          const row = req.result;
+          if (row && Object.entries(when || {}).every(([k, v]) => row[k] === v)) os.put({ ...row, ...patch });
+        };
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    })));
+  }, [db]);
+
+  /** Delete one row and its PDF annotations, without touching Drive. */
+  const deleteRecord = useCallback((storeName, driveId) => new Promise((resolve, reject) => {
+    const tx = db.transaction([storeName, PDF_ANNOTATIONS_STORE], 'readwrite');
+    tx.objectStore(storeName).delete(driveId);
+    tx.objectStore(PDF_ANNOTATIONS_STORE).delete(pdfAnnotationSidecarKey(driveId, storeName));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  }), [db]);
+
+  /**
+   * Merge rows that point at the same Drive file (left behind by earlier versions of sync).
+   * Keeps the row with unsaved edits, else the one holding data; tags and sharing are combined
+   * and desk layouts are pointed at the surviving row.
+   */
+  const dedupeLocalRecords = useCallback(async () => {
+    const { items: allItems, channels: allChannels, desks: allDesks } = await getSyncSnapshot();
+    const groups = new Map();
+    const collect = (rows, kind, storeOf) => rows.forEach((row) => {
+      const id = googleIdOf(row);
+      if (id) groups.set(`${kind}:${id}`, [...(groups.get(`${kind}:${id}`) || []), { row, storeName: storeOf(row) }]);
+    });
+    collect(allItems, 'item', (r) => r.idbStore);
+    collect(allChannels, 'channel', () => CHANNELS_STORE);
+    collect(allDesks, 'desk', () => DESKS_STORE);
+
+    const rekey = new Map(); // dropped layout key → surviving layout key
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const isDesk = group[0].storeName === DESKS_STORE;
+      const score = ({ row, storeName }) =>
+        (isContentDirty(row) && (isDesk || row.data) ? 4 : 0) + (row.data ? 2 : 0) + (isDesk || storeName === storeForType(row.type) ? 1 : 0);
+      const [keep, ...drop] = [...group].sort((a, b) => score(b) - score(a) || modifiedTimeSortKey(b.row) - modifiedTimeSortKey(a.row));
+      if (!isDesk && drop.some((d) => d.row.data && isContentDirty(d.row))) continue; // two unsaved versions: leave both
+      let row = keep.row;
+      for (const { row: other } of drop) {
+        if (isDesk) row = { ...mergeDesk(undefined, row, other), dirty: true, localModifiedAt: editTime(row) };
+        row = {
+          ...other, ...row,
+          coverImage: row.coverImage || other.coverImage,
+          coverImageDriveId: row.coverImage ? row.coverImageDriveId : other.coverImageDriveId,
+          tags: normalizeTagsList([...(row.tags || []), ...(other.tags || [])]),
+          sharedWith: normalizeEmails([...(row.sharedWith || []), ...(other.sharedWith || [])]),
+        };
+        rekey.set(deskLayoutKey(other.driveId), deskLayoutKey(keep.row.driveId));
+      }
+      const { idbStore: _store, ...stored } = row;
+      await updateRow(db, keep.storeName, keep.row.driveId, () => ({ ...stored, driveId: keep.row.driveId, metaDirtyAt: Date.now() }));
+      for (const d of drop) {
+        if (d.storeName !== keep.storeName || d.row.driveId !== keep.row.driveId) await deleteRecord(d.storeName, d.row.driveId);
+      }
+    }
+    for (const [from, to] of rekey) if (from === to) rekey.delete(from);
+    if (!rekey.size) return;
+    for (const { driveId } of allDesks) {
+      await updateRow(db, DESKS_STORE, driveId, (desk) => {
+        const layout = desk?.layout || {};
+        const uses = (c) => rekey.has(c.fromKey) || rekey.has(c.toKey);
+        if (!desk || (!Object.keys(layout).some((k) => rekey.has(k)) && !(desk.connections || []).some(uses))) return null;
+        const next = {};
+        for (const [k, pos] of Object.entries(layout)) {
+          const key = rekey.get(k) || k;
+          if (!(key in next) || !rekey.has(k)) next[key] = pos;
+        }
+        const connections = (desk.connections || []).map((c) =>
+          (uses(c) ? { ...c, fromKey: rekey.get(c.fromKey) || c.fromKey, toKey: rekey.get(c.toKey) || c.toKey } : c));
+        return { ...desk, layout: next, connections, localModifiedAt: editTime(desk), dirty: true, rev: (desk.rev || 0) + 1 };
+      });
+    }
+  }, [db, getSyncSnapshot, deleteRecord]);
 
   const setRecordTags = useCallback((driveId, storeName, tags) => {
     if (!db) return Promise.reject(new Error('Database not initialized'));
@@ -1796,7 +1678,7 @@ export const useIndexedDB = () => {
       getReq.onsuccess = () => {
         const existing = getReq.result;
         if (!existing) { reject(new Error('Record not found')); return; }
-        const putReq = os.put({ ...existing, tags: normalized, localModifiedAt: new Date() });
+        const putReq = os.put({ ...existing, tags: normalized, metaDirtyAt: Date.now() });
         putReq.onsuccess = () => {
           if (storeName === CHANNELS_STORE) loadChannels('setRecordTags');
           else if (storeName === DESKS_STORE) loadDesks('setRecordTags');
@@ -1820,7 +1702,7 @@ export const useIndexedDB = () => {
       getReq.onsuccess = () => {
         const existing = getReq.result;
         if (!existing) { reject(new Error('Record not found')); return; }
-        const putReq = os.put({ ...existing, sharedWith, localModifiedAt: new Date() });
+        const putReq = os.put({ ...existing, sharedWith, metaDirtyAt: Date.now() });
         putReq.onsuccess = () => {
           if (storeName === CHANNELS_STORE) loadChannels('setItemSharedWith');
           else if (storeName === DESKS_STORE) loadDesks('setItemSharedWith');
@@ -1833,82 +1715,6 @@ export const useIndexedDB = () => {
     });
   }, [db, loadItems, loadChannels]);
 
-  // Updates sharedWith on an item/channel by driveId without touching localModifiedAt,
-  // so the record is not marked dirty for backup. Used to pull Drive-authoritative
-  // sharedWith state into local IDB when two browser sessions diverge.
-  const mergeItemSharedWithByDriveId = useCallback(async (driveId, emails) => {
-    if (!db) return false;
-    const existing = (await getBookByDriveFileId(driveId)) || (await getBookByDriveId(driveId));
-    if (!existing) return false;
-    const sharedWith = (emails || []).map((e) => String(e).trim().toLowerCase()).filter(Boolean);
-    const storeName = storeForType(existing.type);
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(storeName, 'readwrite');
-      const os = tx.objectStore(storeName);
-      const getReq = os.get(existing.driveId);
-      getReq.onsuccess = () => {
-        const rec = getReq.result;
-        if (!rec) { resolve(false); return; }
-        const putReq = os.put({ ...rec, sharedWith });
-        putReq.onsuccess = () => resolve(true);
-        putReq.onerror = () => reject(putReq.error);
-      };
-      getReq.onerror = () => reject(getReq.error);
-    });
-  }, [db, getBookByDriveId, getBookByDriveFileId]);
-
-  const mergeChannelSharedWithByDriveId = useCallback(async (driveId, emails) => {
-    if (!db) return false;
-    const existing = (await getChannelByDriveFileId(driveId)) || (await getChannelByDriveId(driveId));
-    if (!existing) return false;
-    const sharedWith = (emails || []).map((e) => String(e).trim().toLowerCase()).filter(Boolean);
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(CHANNELS_STORE, 'readwrite');
-      const os = tx.objectStore(CHANNELS_STORE);
-      const getReq = os.get(existing.driveId);
-      getReq.onsuccess = () => {
-        const rec = getReq.result;
-        if (!rec) { resolve(false); return; }
-        const putReq = os.put({ ...rec, sharedWith });
-        putReq.onsuccess = () => resolve(true);
-        putReq.onerror = () => reject(putReq.error);
-      };
-      getReq.onerror = () => reject(getReq.error);
-    });
-  }, [db, getChannelByDriveId, getChannelByDriveFileId]);
-
-  const mergeDeskSharedWithByDriveId = useCallback(async (driveId, emails) => {
-    if (!db) return false;
-    const existing = (await getDeskByDriveFileId(driveId)) || (await getDeskByDriveId(driveId));
-    if (!existing) return false;
-    const sharedWith = (emails || []).map((e) => String(e).trim().toLowerCase()).filter(Boolean);
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(DESKS_STORE, 'readwrite');
-      const os = tx.objectStore(DESKS_STORE);
-      const getReq = os.get(existing.driveId);
-      getReq.onsuccess = () => {
-        const rec = getReq.result;
-        if (!rec) { resolve(false); return; }
-        const putReq = os.put({ ...rec, sharedWith });
-        putReq.onsuccess = () => resolve(true);
-        putReq.onerror = () => reject(putReq.error);
-      };
-      getReq.onerror = () => reject(getReq.error);
-    });
-  }, [db, getDeskByDriveId]);
-
-  const deleteDeskByDriveId = useCallback(async (driveId) => {
-    const normalizedDriveId = String(driveId || '').trim();
-    if (!db || !normalizedDriveId) return false;
-    const existing = await getDeskByDriveId(normalizedDriveId);
-    if (!existing) return false;
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(DESKS_STORE, 'readwrite');
-      const req = tx.objectStore(DESKS_STORE).delete(existing.driveId);
-      req.onsuccess = () => { loadDesks('deleteDeskByDriveId'); resolve(true); };
-      req.onerror = (e) => reject(e.target.error);
-    });
-  }, [db, getDeskByDriveId, loadDesks]);
 
   const renameItem = useCallback((driveId, storeName, nextName) => {
     if (!db) return Promise.reject(new Error('Database not initialized'));
@@ -1922,7 +1728,10 @@ export const useIndexedDB = () => {
       getReq.onsuccess = () => {
         const existing = getReq.result;
         if (!existing) { reject(new Error('Record not found')); return; }
-        const putReq = os.put({ ...existing, name, localModifiedAt: new Date() });
+        const putReq = os.put({
+          ...existing, name, localModifiedAt: editTime(existing),
+          ...(storeName === DESKS_STORE ? { dirty: true, rev: (existing.rev || 0) + 1 } : {}),
+        });
         putReq.onsuccess = () => {
           if (storeName === CHANNELS_STORE) loadChannels('renameItem');
           else if (storeName === DESKS_STORE) loadDesks('renameItem');
@@ -2036,7 +1845,7 @@ export const useIndexedDB = () => {
           version: 1,
           annotationDriveId: prev?.annotationDriveId || '',
           modifiedTime: prev?.modifiedTime || '',
-          localModifiedAt: now,
+          localModifiedAt: editTime(prev),
         };
         const p = os.put(rec);
         p.onsuccess = () => resolve();
@@ -2046,60 +1855,24 @@ export const useIndexedDB = () => {
     });
   }, [db]);
 
-  const setCoverImageDriveSync = useCallback((itemDriveId, storeName, { coverImageDriveId, modifiedTime } = {}) => {
-    if (!db || itemDriveId == null || !storeName) return Promise.reject(new Error('Database not initialized'));
-    return new Promise((resolve, reject) => {
-      let tx;
-      try { tx = db.transaction(storeName, 'readwrite'); }
-      catch (err) { reject(err); return; }
-      const os = tx.objectStore(storeName);
-      const g = os.get(itemDriveId);
-      g.onsuccess = () => {
-        const rec = g.result;
-        if (!rec) { resolve(); return; }
-        const updated = { ...rec };
-        if (coverImageDriveId != null && String(coverImageDriveId).trim() !== '') {
-          updated.coverImageDriveId = String(coverImageDriveId).trim();
-        }
-        if (modifiedTime != null) {
-          updated.modifiedTime = modifiedTime;
-          updated.localModifiedAt = new Date(modifiedTime);
-        }
-        const p = os.put(updated);
-        p.onsuccess = () => resolve();
-        p.onerror = () => reject(p.error);
-      };
-      g.onerror = () => reject(g.error);
-    });
-  }, [db]);
-
-  const upsertDriveCoverImage = useCallback(async (driveFile, blob) => {
+  /** Attach a downloaded cover to its item. `itemDriveId`/`storeName` identify the row; names are not used. */
+  const upsertDriveCoverImage = useCallback(async ({ driveId, itemDriveId, storeName, mimeType }, blob, { silent = false, metaDirtyAt } = {}) => {
     if (!db || !blob) return 'skipped';
-    const item = await getBookByName(driveFile.parentItemName);
-    if (!item) return 'skipped';
-    const storeName = storeForType(item.type);
-    return new Promise((resolve, reject) => {
-      let tx;
-      try { tx = db.transaction(storeName, 'readwrite'); }
-      catch (err) { resolve('skipped'); return; }
-      const os = tx.objectStore(storeName);
-      const g = os.get(item.driveId);
-      g.onsuccess = () => {
-        const rec = g.result;
-        if (!rec) { resolve('skipped'); return; }
-        const p = os.put({
-          ...rec,
-          coverImage: { name: driveFile.parentItemName, type: driveFile.mimeType, data: blob },
-          coverImageDriveId: String(driveFile.driveId || '').trim(),
-        });
-        p.onsuccess = () => { loadItems('upsertDriveCoverImage'); resolve('updated'); };
-        p.onerror = () => reject(p.error);
+    const stored = await updateRow(db, storeName, itemDriveId, (row) => {
+      if (!row || (row.coverImage?.data && !row.coverImageDriveId)) return null; // a newer local cover is waiting to upload
+      return {
+        ...row,
+        coverImage: { name: row.name, type: mimeType, data: blob },
+        coverImageDriveId: driveId,
+        ...(metaDirtyAt ? { metaDirtyAt } : {}),
       };
-      g.onerror = () => reject(g.error);
     });
-  }, [db, getBookByName, loadItems]);
+    if (!stored) return 'skipped';
+    if (!silent) loadItems('upsertDriveCoverImage');
+    return 'updated';
+  }, [db, loadItems]);
 
-  const setPdfAnnotationDriveSync = useCallback((itemDriveId, idbStore, { annotationDriveId, modifiedTime, pdfDriveId } = {}) => {
+  const setPdfAnnotationDriveSync = useCallback((itemDriveId, idbStore, { annotationDriveId, modifiedTime, pdfDriveId, uploadedLocalModifiedAt } = {}) => {
     if (!db || itemDriveId == null || !idbStore) return Promise.reject(new Error('Database not initialized'));
     const sidecarKey = pdfAnnotationSidecarKey(itemDriveId, idbStore);
     return new Promise((resolve, reject) => {
@@ -2128,8 +1901,10 @@ export const useIndexedDB = () => {
           rec.annotationDriveId = String(annotationDriveId).trim();
         }
         if (modifiedTime != null && String(modifiedTime).trim() !== '') {
+          const editedSince = uploadedLocalModifiedAt !== undefined
+            && (timeMs(prev.localModifiedAt) ?? 0) > (timeMs(uploadedLocalModifiedAt) ?? 0);
           rec.modifiedTime = modifiedTime;
-          rec.localModifiedAt = new Date(modifiedTime);
+          rec.localModifiedAt = editedSince ? editTime(rec) : new Date(modifiedTime);
         }
         const p = os.put(rec);
         p.onsuccess = () => resolve();
@@ -2139,76 +1914,36 @@ export const useIndexedDB = () => {
     });
   }, [db]);
 
-  const upsertDrivePdfAnnotation = useCallback((driveFile, text) => {
-    if (!db) return Promise.resolve('skipped');
-    const payload = parsePdfAnnotationSidecarText(text);
-    if (!payload) return Promise.resolve('skipped');
-
+  const upsertDrivePdfAnnotation = useCallback(async (driveFile, text) => {
+    const payload = db ? parsePdfAnnotationSidecarText(text) : null;
+    if (!payload) return 'skipped';
+    const found = await findByGoogleId(db, payload.pdfDriveId, [BOOKS_STORE, NOTES_STORE]);
+    if (found?.record.type !== 'application/pdf') return 'skipped';
+    const itemDriveId = found.record.driveId;
+    let action = 'added';
     return new Promise((resolve, reject) => {
-      let tx;
-      try { tx = db.transaction([BOOKS_STORE, NOTES_STORE], 'readonly'); }
-      catch (err) { resolve('skipped'); return; }
-
-      const findPdfRow = (storeName) =>
-        new Promise((res, rej) => {
-          const r = tx.objectStore(storeName).get(payload.pdfDriveId);
-          r.onsuccess = () => {
-            const row = r.result;
-            res(row && row.type === 'application/pdf' ? row : null);
-          };
-          r.onerror = () => rej(r.error);
+      const tx = db.transaction(PDF_ANNOTATIONS_STORE, 'readwrite');
+      const os = tx.objectStore(PDF_ANNOTATIONS_STORE);
+      const sidecarKey = pdfAnnotationSidecarKey(itemDriveId, found.store);
+      const req = os.get(sidecarKey);
+      req.onsuccess = () => {
+        const existing = req.result;
+        const at = timeMs(existing?.modifiedTime);
+        const locallyEdited = at != null && (timeMs(existing.localModifiedAt) ?? 0) > at;
+        if (existing && (locallyEdited || (at != null && timeMs(driveFile.modifiedTime) <= at))) { action = 'skipped'; return; }
+        if (existing) action = 'updated';
+        os.put({
+          sidecarKey, itemDriveId, idbStore: found.store,
+          pdfDriveId: payload.pdfDriveId,
+          annotations: Array.isArray(payload.annotations) ? payload.annotations : [],
+          version: payload.version || 1,
+          annotationDriveId: driveFile.driveId,
+          modifiedTime: driveFile.modifiedTime,
+          localModifiedAt: new Date(driveFile.modifiedTime),
         });
-
-      Promise.all([findPdfRow(BOOKS_STORE), findPdfRow(NOTES_STORE)])
-        .then(([fromBooks, fromNotes]) => {
-          const book = fromBooks || fromNotes;
-          const idbStore = fromBooks ? BOOKS_STORE : NOTES_STORE;
-          if (!book) {
-            resolve('skipped');
-            return;
-          }
-          const sk = pdfAnnotationSidecarKey(book.driveId, idbStore);
-          let tw;
-          try { tw = db.transaction(PDF_ANNOTATIONS_STORE, 'readwrite'); }
-          catch (e) { resolve('skipped'); return; }
-          const os = tw.objectStore(PDF_ANNOTATIONS_STORE);
-          const g = os.get(sk);
-          g.onsuccess = () => {
-            const existing = g.result;
-            if (
-              existing &&
-              sidecarTimeMs(existing.localModifiedAt) != null &&
-              sidecarTimeMs(existing.modifiedTime) != null &&
-              sidecarTimeMs(existing.localModifiedAt) > sidecarTimeMs(existing.modifiedTime)
-            ) {
-              resolve('skipped');
-              return;
-            }
-            const driveNewer =
-              !existing?.modifiedTime ||
-              new Date(driveFile.modifiedTime) > new Date(existing.modifiedTime);
-            if (existing && !driveNewer) {
-              resolve('skipped');
-              return;
-            }
-            const rec = {
-              sidecarKey: sk,
-              itemDriveId: book.driveId,
-              idbStore,
-              pdfDriveId: payload.pdfDriveId,
-              annotations: Array.isArray(payload.annotations) ? payload.annotations : [],
-              version: payload.version || 1,
-              annotationDriveId: driveFile.driveId,
-              modifiedTime: driveFile.modifiedTime,
-              localModifiedAt: new Date(driveFile.modifiedTime),
-            };
-            const p = os.put(rec);
-            p.onsuccess = () => resolve(existing ? 'updated' : 'added');
-            p.onerror = () => reject(p.error);
-          };
-          g.onerror = () => reject(g.error);
-        })
-        .catch(reject);
+      };
+      tx.oncomplete = () => resolve(action);
+      tx.onerror = () => reject(tx.error);
     });
   }, [db]);
 
@@ -2328,29 +2063,21 @@ export const useIndexedDB = () => {
     items, channels, desks, isInitialized, dataReady,
     addItem, updateItem, deleteItem, clearAll,
     setNoteCoverImage,
-    addImage, getImagesForNote, getAllImages,
-    getImageByDriveId, getImageByName, upsertDriveImage, getNotes,
+    addImage, getImagesForNote, upsertDriveImage,
     setItemDriveId, setNoteFolderData,
     addChannel, deleteChannel, updateChannel,
-    getChannelByDriveId, upsertDriveChannel,
-    getBookByDriveId, getBookByDriveFileId, getBookByName, upsertDriveBook, updateBookBlob,
-    getChannelByDriveFileId, getDeskByDriveFileId,
-    deleteItemByDriveId, deleteChannelByDriveId,
-    getLocalRecordsByOwnerEmail,
+    upsertDriveChannel,
+    getBookByDriveFileId, upsertDriveBook, updateBookBlob,
     addDesk, deleteDesk, setDeskLayout, setDeskConnections, setDeskTextItems, setDeskSections, migrateDeskLayout,
-    getDeskByDriveId, upsertDriveDesk, clearDeskDirty,
+    upsertDriveDesk,
+    getRecord, getSyncSnapshot, patchRecords, deleteRecord, dedupeLocalRecords,
     setRecordTags,
     setItemSharedWith,
-    mergeItemSharedWithByDriveId,
-    mergeChannelSharedWithByDriveId,
-    mergeDeskSharedWithByDriveId,
-    deleteDeskByDriveId,
     renameItem,
     setItemReadingPosition,
     getAnnotationByDriveId,
     getPdfAnnotationSidecar,
     putPdfAnnotationsForItem,
-    setCoverImageDriveSync,
     upsertDriveCoverImage,
     setPdfAnnotationDriveSync,
     upsertDrivePdfAnnotation,

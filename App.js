@@ -17,6 +17,7 @@ import { getDriveCredentials, hasGoogleApiKeyOrProxy } from './utils/driveCreden
 import { getDriveFolderId } from './utils/driveFolderStorage.js';
 import { DeleteContentModal } from './components/DeleteContentModal.js';
 import { getOwnerDriveAccessToken } from './utils/driveAccessToken.js';
+import { ownerSyncHelpers } from './utils/ownerSyncWiring.js';
 import { deleteDriveFilesForChannel, deleteDriveFilesForDesk, deleteDriveFilesForMergedItem } from './utils/deleteLibraryContentOnDrive.js';
 import { useUnloadGuard } from './hooks/useUnloadGuard.js';
 
@@ -58,21 +59,16 @@ const App = () => {
   const {
     items, channels, desks, addItem, updateItem, deleteItem, clearAll, isInitialized,
     setNoteCoverImage,
-    addImage, getImagesForNote, getAllImages,
-    getImageByDriveId, getImageByName, upsertDriveImage, getNotes,
+    addImage, getImagesForNote, upsertDriveImage,
     setItemDriveId, setNoteFolderData,
     addChannel, deleteChannel, updateChannel,
-    getChannelByDriveId, getChannelByDriveFileId, upsertDriveChannel,
-    getBookByDriveId, getBookByDriveFileId, getBookByName, upsertDriveBook, updateBookBlob,
-    deleteItemByDriveId, deleteChannelByDriveId, getLocalRecordsByOwnerEmail,
+    upsertDriveChannel,
+    getBookByDriveFileId, upsertDriveBook, updateBookBlob,
     addDesk, deleteDesk, setDeskLayout, setDeskConnections, setDeskTextItems, setDeskSections, migrateDeskLayout,
-    getDeskByDriveId, getDeskByDriveFileId, upsertDriveDesk, clearDeskDirty,
+    upsertDriveDesk,
+    getRecord, getSyncSnapshot, patchRecords, deleteRecord, dedupeLocalRecords,
     setRecordTags,
     setItemSharedWith,
-    mergeItemSharedWithByDriveId,
-    mergeChannelSharedWithByDriveId,
-    mergeDeskSharedWithByDriveId,
-    deleteDeskByDriveId,
     renameItem,
     setItemReadingPosition,
     getAnnotationByDriveId,
@@ -80,7 +76,6 @@ const App = () => {
     putPdfAnnotationsForItem,
     setPdfAnnotationDriveSync,
     upsertDrivePdfAnnotation,
-    setCoverImageDriveSync,
     upsertDriveCoverImage,
     getMergedLibraryItems,
     loadItems,
@@ -576,6 +571,15 @@ const App = () => {
     return result;
   }, [setItemDriveId, currentVideo, currentChannel, currentDesk]);
 
+  /** Everything the Drive sync code needs from the database, shared by Library and Desk. */
+  const syncHelpers = ownerSyncHelpers({
+    onSetDriveId: promotingSetItemDriveId, onSetNoteFolderData: setNoteFolderData,
+    upsertDriveBook, upsertDriveChannel, upsertDriveDesk, upsertDriveCoverImage, upsertDriveImage, upsertDrivePdfAnnotation,
+    getSyncSnapshot, getRecord, patchRecords, deleteRecord, dedupeLocalRecords, getBookByDriveFileId,
+    getPdfAnnotationSidecar, setPdfAnnotationDriveSync, getAnnotationByDriveId,
+    loadAll, ownerEmail: googleUserEmail,
+  });
+
   const handleAddDesk = async (name) => {
     const driveId = await addDesk(name, googleUserEmail);
     const newDesk = { driveId, name, layout: {}, connections: [] };
@@ -660,6 +664,8 @@ const App = () => {
     setPendingItemDelete(video);
   };
 
+  const indexOptions = () => ({ folderId: getDriveFolderId().trim(), ownerEmail: googleUserEmail });
+
   const closeItemDeleteModal = () => setPendingItemDelete(null);
 
   const runItemDeleteLocal = async () => {
@@ -677,7 +683,7 @@ const App = () => {
     if (!pendingItemDelete) return;
     try {
       const token = await getOwnerDriveAccessToken();
-      await deleteDriveFilesForMergedItem(token, pendingItemDelete, getImagesForNote);
+      await deleteDriveFilesForMergedItem(token, pendingItemDelete, getImagesForNote, indexOptions());
       await deleteItem(pendingItemDelete.driveId, pendingItemDelete.type);
       closeItemDeleteModal();
     } catch (e) {
@@ -717,7 +723,7 @@ const App = () => {
     if (!pendingChannelDelete) return;
     try {
       const token = await getOwnerDriveAccessToken();
-      await deleteDriveFilesForChannel(token, pendingChannelDelete);
+      await deleteDriveFilesForChannel(token, pendingChannelDelete, indexOptions());
       await deleteChannel(pendingChannelDelete.driveId);
       closeChannelDeleteModal();
       handleBackToLibrary();
@@ -742,7 +748,7 @@ const App = () => {
     if (!pendingDeskDelete) return;
     try {
       const token = await getOwnerDriveAccessToken();
-      await deleteDriveFilesForDesk(token, pendingDeskDelete);
+      await deleteDriveFilesForDesk(token, pendingDeskDelete, indexOptions());
       await deleteDesk(pendingDeskDelete.driveId);
       closeDeskDeleteModal();
     } catch (e) {
@@ -885,51 +891,20 @@ const App = () => {
           onSelectDesk: handleSelectDesk,
           onAddDesk: handleAddDesk,
           onRequestDeleteDesk: handleRequestDeleteDesk,
-          onAddItem: addItem,
           onSetNoteCoverImage: setNoteCoverImage,
           onDeleteItem: deleteItem,
           onClearLibrary: clearAll,
-          onSetDriveId: promotingSetItemDriveId,
-          onSetNoteFolderData: setNoteFolderData,
-          onGetAllImages: getAllImages,
+          syncHelpers,
           getImagesForNote,
           onAddChannel: addChannel,
           onDeleteChannel: deleteChannel,
-          getChannelByDriveId,
-          getChannelByDriveFileId,
-          upsertDriveChannel,
-          getDeskByDriveId,
-          getDeskByDriveFileId,
-          upsertDriveDesk,
-          getBookByDriveId,
-          getBookByDriveFileId,
-          getBookByName,
-          upsertDriveBook,
-          deleteItemByDriveId,
-          deleteChannelByDriveId,
-          getLocalRecordsByOwnerEmail,
-          getImageByDriveId,
-          getImageByName,
-          upsertDriveImage,
-          getNotes,
-          getAnnotationByDriveId,
-          getPdfAnnotationSidecar,
-          setPdfAnnotationDriveSync,
-          upsertDrivePdfAnnotation,
           setRecordTags,
           setItemSharedWith,
-          mergeItemSharedWithByDriveId,
-          mergeChannelSharedWithByDriveId,
-          mergeDeskSharedWithByDriveId,
-          deleteDeskByDriveId,
-          clearDeskDirty,
           renameItem,
           getMergedLibraryItems,
           getTotalStorageUsed,
           onGoogleUserEmail: setGoogleUserEmail,
           onDriveCredentialsChanged: recheckDriveOAuthGate,
-          loadItems,
-          loadChannels,
           loadAll,
           userType,
           userConfig,
@@ -942,8 +917,6 @@ const App = () => {
           onOpenFile: () => fileInputRef.current?.click(),
           onOpenUrl: () => setIsUrlOpen(true),
           onOpenImage: () => imageInputRef.current?.click(),
-          setCoverImageDriveSync,
-          upsertDriveCoverImage,
           isSyncing,
           setIsSyncing,
           syncProgress,
@@ -1009,8 +982,7 @@ const App = () => {
               onOpenFile: isEditor ? () => fileInputRef.current?.click() : undefined,
               onOpenImage: isEditor ? () => imageInputRef.current?.click() : undefined,
               onOpenUrl: isEditor ? () => setIsUrlOpen(true) : undefined,
-              onSetItemDriveId: isEditor ? promotingSetItemDriveId : undefined,
-              getBookByDriveId,
+              syncHelpers: isEditor ? syncHelpers : undefined,
               onRequestDeleteItem: isEditor ? handleRequestDeleteItem : undefined,
               onRequestDeleteChannel: isEditor ? handleRequestDeleteChannel : undefined,
               onCreateDesk: isEditor ? handleCreateDeskForLayout : undefined,

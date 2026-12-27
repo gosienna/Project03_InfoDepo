@@ -227,9 +227,10 @@ Round-trip: `htmlDivsToMarkdown` serializes `<table>` elements back to pipe-deli
   - `getUserFolderId`
   - `listPeerUsers`
   - `listAllUserEmails`
-- `utils/ownerIndex.js`: writes/reads `_infodepo_index.json`.
-- `utils/peerSync.js`: viewer peer-content discovery, two-phase download (`globalTotal` computed before any downloads start), and prune.
-- `utils/driveSync.js`: `syncDriveToLocal` (pre-scans note bundles; unified `X / N` counter across all phases; cover sidecars handled silently in Phase 4) and `backupAllToGDrive`.
+- `utils/ownerIndex.js`: reads and patches `_infodepo_index.json`.
+- `utils/peerSync.js`: discovers, downloads and prunes content shared by peers.
+- `components/DriveDuplicates.js` + `utils/driveDuplicates.js`: System Settings section that finds duplicate Drive files and moves selected ones to Trash.
+- `utils/driveSync.js`: `classifyChanges` plus the upload and download steps. Requests go through `utils/driveClient.js`; what changed on Drive comes from `utils/driveChanges.js`.
 - `utils/driveSharePermissions.js`: applies Drive ACLs from `sharedWith`.
 - `utils/libraryDriveSync.js`: `runOwnerSyncPipeline` (backup + pull + owner index + peer sync) and `runViewerDeskSyncPipeline` (viewer desk backup + pull only).
 

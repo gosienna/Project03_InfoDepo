@@ -19,12 +19,13 @@ import { fetchGoogleUserEmail } from '../utils/googleUser.js';
 import { normalizeTag } from '../utils/tagUtils.js';
 import { OWNER_DRIVE_SCOPE } from '../utils/driveScopes.js';
 import { DeleteContentModal } from './DeleteContentModal.js';
+import { DriveDuplicates } from './DriveDuplicates.js';
 import { applySharedWithToDriveFiles } from '../utils/driveSharePermissions.js';
 import { getOwnerDriveAccessToken, invalidateDriveAccessTokenCache } from '../utils/driveAccessToken.js';
 import { deleteDriveFilesForMergedItem, deleteDriveFilesForChannel } from '../utils/deleteLibraryContentOnDrive.js';
-import { getIndexFileId, fetchOwnerIndex, writeOwnerIndex, updateOwnerIndexEntry } from '../utils/ownerIndex.js';
+import { buildIndexEntry, getIndexFileId, fetchOwnerIndex, patchOwnerIndex } from '../utils/ownerIndex.js';
 import { listAllUserEmails, getUserFolderId } from '../utils/userConfig.js';
-import { syncSharedFromPeers } from '../utils/peerSync.js';
+import { pullSharedFromIndex, syncSharedFromPeers } from '../utils/peerSync.js';
 import {
   LIBRARY_DISPLAY_POLICIES,
   modifiedTimeSortMs,
@@ -41,7 +42,9 @@ import {
   resetDriveImplicitUploadToken,
 } from '../utils/driveOAuthImplicitFlowToken.js';
 import { useDriveTileUpload, channelUploadKey } from '../hooks/useDriveTileUpload.js';
-import { backupSingleDesk, syncSingleDeskFromDrive, pullChangedItems, pullMissingDeskLayoutRefs } from '../utils/driveSync.js';
+import { backupSingleDesk, deskCleanPatch, syncSingleDeskFromDrive, pullMissingDeskLayoutRefs } from '../utils/driveSync.js';
+import { throttle } from '../utils/driveClient.js';
+import { googleIdOf } from '../utils/syncRecords.js';
 
 /** Ensures startup background sync runs once per page load (survives React Strict Mode remount). */
 let ownerBackgroundSyncScheduled = false;
@@ -53,34 +56,17 @@ const LIBRARY_PAGE_SIZE = 20;
 export const Library = ({
   items, channels, desks,
   onSelectItem, onSelectChannel, onSelectDesk, onAddDesk, onRequestDeleteDesk,
-  onAddItem, onSetNoteCoverImage, onDeleteItem, onClearLibrary,
-  onSetDriveId, onSetNoteFolderData, onGetAllImages, getImagesForNote,
+  onSetNoteCoverImage, onDeleteItem, onClearLibrary,
+  syncHelpers,
+  getImagesForNote,
   onAddChannel, onDeleteChannel,
-  getChannelByDriveId, getChannelByDriveFileId, upsertDriveChannel,
-  getDeskByDriveId, getDeskByDriveFileId, upsertDriveDesk,
-  getBookByDriveId, getBookByDriveFileId, getBookByName, upsertDriveBook,
-  deleteItemByDriveId, deleteChannelByDriveId, getLocalRecordsByOwnerEmail,
-  getImageByDriveId, getImageByName, upsertDriveImage, getNotes,
-  getPdfAnnotationSidecar,
-  setPdfAnnotationDriveSync,
-  upsertDrivePdfAnnotation,
-  getAnnotationByDriveId,
-  setCoverImageDriveSync,
-  upsertDriveCoverImage,
   setRecordTags,
   setItemSharedWith,
-  mergeItemSharedWithByDriveId,
-  mergeChannelSharedWithByDriveId,
-  mergeDeskSharedWithByDriveId,
-  deleteDeskByDriveId,
-  clearDeskDirty,
   renameItem,
   getMergedLibraryItems,
   getTotalStorageUsed,
   onGoogleUserEmail,
   onDriveCredentialsChanged,
-  loadItems,
-  loadChannels,
   loadAll,
   userType,
   userConfig,
@@ -189,13 +175,14 @@ export const Library = ({
 
   const runPendingDeleteWithDrive = async () => {
     if (!pendingDelete) return;
+    const indexOptions = { folderId: driveFolderId, ownerEmail: normalizedUserEmail };
     try {
       const token = await getOwnerDriveAccessToken();
       if (pendingDelete.kind === 'item') {
-        await deleteDriveFilesForMergedItem(token, pendingDelete.item, getImagesForNote);
+        await deleteDriveFilesForMergedItem(token, pendingDelete.item, getImagesForNote, indexOptions);
         await onDeleteItem(pendingDelete.item.driveId, pendingDelete.item.type);
       } else {
-        await deleteDriveFilesForChannel(token, pendingDelete.channel);
+        await deleteDriveFilesForChannel(token, pendingDelete.channel, indexOptions);
         await onDeleteChannel(pendingDelete.channel.driveId);
       }
       closePendingDelete();
@@ -306,7 +293,7 @@ export const Library = ({
     let prevIndex = null;
     if (targetedOnly && overrideRecord && Array.isArray(previousSharedWith)) {
       prevIndex = {
-        items: [{ driveId: String(overrideRecord.driveId || '').trim(), sharedWith: previousSharedWith }],
+        items: [{ driveId: googleIdOf(overrideRecord), sharedWith: previousSharedWith }],
       };
     }
     if (String(driveFolderId || '').trim()) {
@@ -331,7 +318,7 @@ export const Library = ({
         ]),
       ];
       if (indexEmails.length > 0) {
-        itemsForAcl = [...itemsForAcl, { driveId: indexFid, sharedWith: indexEmails }];
+        itemsForAcl = [...itemsForAcl, { driveFileId: indexFid, sharedWith: indexEmails }];
       }
     }
     console.log('[InfoDepo] ACL step: apply Drive permissions');
@@ -353,10 +340,6 @@ export const Library = ({
   const handleSetSharedWith = async (record, storeName, emails) => {
     const previousSharedWith = Array.isArray(record?.sharedWith) ? [...record.sharedWith] : [];
     await setItemSharedWith(record.driveId, storeName, emails);
-
-    // Track channel mutations so we can patch stale React state when writing the index.
-    // loadChannels/loadDesks are async — state won't have caught up by the time writeOwnerIndex runs.
-    const propagatedChannelUpdates = new Map(); // channelId → merged sharedWith
 
     // When sharing a desk, propagate newly added emails to all items/channels in the layout.
     // Removal from the desk does NOT revoke item-level access (items may be independently shared).
@@ -380,7 +363,6 @@ export const Library = ({
           if (ch) {
             const merged = [...new Set([...(ch.sharedWith || []), ...addedEmails])];
             await setItemSharedWith(ch.driveId, 'channels', merged);
-            propagatedChannelUpdates.set(ch.driveId, merged);
           }
         }
       }
@@ -428,30 +410,24 @@ export const Library = ({
         window.alert(`Some Google Drive permission updates failed (${aclResult.failed}). The recipient may not see this item yet.`);
       }
       // Ensure receivers can discover latest sharedWith changes without waiting for full Sync.
-      // writeOwnerIndex only needs the OAuth token, not an API key.
       if (String(driveFolderId || '').trim()) {
         try {
           const token = await getDriveTokenForScope(OWNER_DRIVE_SCOPE);
-          const mergedItems = await getMergedLibraryItems();
-          // React state for channels/desks may be stale — loadChannels/loadDesks from
-          // setItemSharedWith are async and likely haven't resolved yet. Patch the
-          // changed record and any channels updated by desk propagation directly.
-          const channelsForIndex = (channels || []).map((c) => {
-            if (storeName === 'channels' && c.driveId === record.driveId) return { ...c, sharedWith: emails };
-            if (propagatedChannelUpdates.has(c.driveId)) return { ...c, sharedWith: propagatedChannelUpdates.get(c.driveId) };
-            return c;
+          // Read what is stored now: React state may not have caught up with the writes above.
+          const snapshot = await syncHelpers.getSyncSnapshot();
+          const rows = [
+            ...snapshot.items.map((r) => [r, r.idbStore]),
+            ...snapshot.channels.map((r) => [r, 'channels']),
+            ...snapshot.desks.map((r) => [r, 'desks']),
+          ].filter(([r]) => r.metaDirtyAt && googleIdOf(r) && !r.driveMissing && canEditShareForRecord(r));
+          await patchOwnerIndex({
+            accessToken: token, folderId: driveFolderId, ownerEmail: normalizedUserEmail,
+            upserts: rows.map(([r, store]) => buildIndexEntry(r, store)),
           });
-          const desksForIndex = storeName === 'desks'
-            ? (desks || []).map((d) => d.driveId === record.driveId ? { ...d, sharedWith: emails } : d)
-            : (desks || []);
-          await writeOwnerIndex({
-            accessToken: token,
-            folderId: driveFolderId,
-            ownerEmail: normalizedUserEmail,
-            items: mergedItems,
-            channels: channelsForIndex,
-            desks: desksForIndex,
-          });
+          await syncHelpers.patchRecords(rows.map(([r, store]) => ({
+            storeName: store, driveId: r.driveId, when: { metaDirtyAt: r.metaDirtyAt }, patch: { metaDirtyAt: null },
+          })));
+          syncHelpers.refresh();
           console.log('[InfoDepo] Owner index updated after sharedWith change.');
         } catch (idxErr) {
           console.warn('[InfoDepo] Failed to update owner index after sharedWith change:', idxErr);
@@ -487,8 +463,7 @@ export const Library = ({
   scheduleAclAfterUploadRef.current = scheduleShareAclReconcile;
 
   const { uploadStatuses, handleUpload, handleChannelUpload } = useDriveTileUpload({
-    onSetDriveId,
-    getRecordByDriveId: getBookByDriveId,
+    syncHelpers,
     scheduleShareAclReconcile: () => scheduleAclAfterUploadRef.current(),
   });
 
@@ -557,87 +532,8 @@ export const Library = ({
           if (!cancelled) setSyncResult({ error: 'Session expired — tap Sync to sign in again.' });
           return;
         }
-        const token = await getDriveTokenForScope(OWNER_DRIVE_SCOPE);
-
-        // Pull viewer's own desks from their personal Drive folder first so they
-        // appear immediately, before shared content from peers is processed.
-        let deskResult = { backed: 0, backupFailed: 0, added: 0, updated: 0, skipped: 0 };
-        const viewerFolderId = getUserFolderId(googleUserEmail, userConfig);
-        if (viewerFolderId) {
-          setSyncProgress('Loading viewer desks…');
-          deskResult = await runViewerDeskSyncPipeline({
-            accessToken: token,
-            folderId: viewerFolderId,
-            desks,
-            ownerEmail: normalizedUserEmail,
-            onSetDriveId: (oldDriveId, storeName, newDriveId, syncMeta = null) =>
-              onSetDriveId(oldDriveId, storeName, newDriveId, { ...(syncMeta || {}), silent: true }),
-            onProgress: setSyncProgress,
-            upsertDriveDesk: (driveFile, deskData, opts) =>
-              upsertDriveDesk(driveFile, deskData, { silent: true }),
-            onBatchComplete: loadAll,
-          });
-          if (!cancelled) loadAll();
-        }
-
-        if (cancelled) return;
-        setSyncProgress('Checking shared content from configured users...');
-        const peerResult = await syncSharedFromPeers({
-          accessToken: token,
-          myEmail: googleUserEmail,
-          config: userConfig,
-          getBookByDriveId,
-          getBookByDriveFileId,
-          upsertDriveBook: (driveFile, blob, assets) =>
-            upsertDriveBook(driveFile, blob, assets, { silent: true }),
-          getChannelByDriveId,
-          getChannelByDriveFileId,
-          upsertDriveChannel: (driveFile, channelData) =>
-            upsertDriveChannel(driveFile, channelData, { silent: true }),
-          getDeskByDriveId,
-          getDeskByDriveFileId,
-          upsertDriveDesk: (driveFile, deskData, opts) =>
-            upsertDriveDesk(driveFile, deskData, { silent: true }),
-          getLocalRecordsByOwnerEmail,
-          deleteItemByDriveId,
-          deleteChannelByDriveId,
-          deleteDeskByDriveId,
-          onProgress: setSyncProgress,
-          lazyBooks: true,
-          onBatchComplete: loadAll,
-        });
-
-        // Also try the viewer's linked driveFolderId as a direct owner folder.
-        // This handles the common case where the viewer entered the owner's folder
-        // at setup but the config does not have the owner's folderId recorded.
-        let linkedResult = { added: 0, updated: 0, skipped: 0 };
-        if (!cancelled && driveFolderId) {
-          setSyncProgress('Checking linked Drive folder for shared content…');
-          try {
-            linkedResult = await pullSharedFromLinkedFolder(token, driveFolderId, googleUserEmail);
-            if (linkedResult.added > 0 || linkedResult.updated > 0) loadAll();
-          } catch (err) {
-            console.warn('[InfoDepo][viewerSync] linked folder pull failed:', err?.message);
-          }
-        }
-
-        if (!cancelled) {
-          console.log('[InfoDepo][viewer-sync] peerSync complete', peerResult, 'linkedFolder:', linkedResult, '— calling loadAll');
-          loadAll();
-          setSyncResult({
-            sharedFor: googleUserEmail,
-            backed: deskResult.backed,
-            backupFailed: deskResult.backupFailed,
-            added: deskResult.added + peerResult.added + linkedResult.added,
-            updated: (deskResult.updated || 0) + (peerResult.updated || 0) + (linkedResult.updated || 0),
-            skipped: deskResult.skipped,
-            removed: peerResult.removed || 0,
-            failed: peerResult.failed,
-            peerAdded: peerResult.added + linkedResult.added,
-            peerRemoved: peerResult.removed || 0,
-            peerFailed: peerResult.failed,
-          });
-        }
+        const result = await viewerSync(await getDriveTokenForScope(OWNER_DRIVE_SCOPE));
+        if (!cancelled) setSyncResult(result);
       } catch (err) {
         console.error('[InfoDepo][viewer-sync] error:', err?.message || err);
         if (!cancelled) setSyncResult({ error: err?.message || 'Viewer shared-content sync failed.' });
@@ -657,10 +553,6 @@ export const Library = ({
     userType,
     googleUserEmail,
     userConfig,
-    getBookByDriveId,
-    upsertDriveBook,
-    getChannelByDriveId,
-    upsertDriveChannel,
     loadAll,
   ]);
 
@@ -685,130 +577,62 @@ export const Library = ({
     onDriveCredentialsChanged?.();
   };
 
-  // Pull items shared with viewerEmail from the owner's index in the given folderId.
-  // Used when the viewer has the owner's folder linked but it's not in the config.
-  const pullSharedFromLinkedFolder = async (accessToken, folderId, viewerEmail) => {
-    const counts = { added: 0, updated: 0, skipped: 0 };
-    if (!folderId || !viewerEmail) return counts;
-    const index = await fetchOwnerIndex({ accessToken, folderId });
-    if (!index || !Array.isArray(index.items)) return counts;
-    const ownerEmail = String(index.ownerEmail || '').trim().toLowerCase();
-    const me = viewerEmail.trim().toLowerCase();
-    if (ownerEmail && ownerEmail === me) return counts; // viewer's own folder; already handled
-    console.log('[InfoDepo][viewerSync] linked folder index:', { ownerEmail, totalItems: index.items.length });
-
-    const sharedWithMe = index.items.filter(entry =>
-      Array.isArray(entry.sharedWith) &&
-      entry.sharedWith.some(e => String(e).trim().toLowerCase() === me)
-    );
-    console.log('[InfoDepo][viewerSync] items shared with me from linked folder:', sharedWithMe.length);
-    if (!sharedWithMe.length) return counts;
-
-    // Freshness check: only pull items absent from IDB or where Drive is newer.
-    // Inject ownerEmail so upsertDriveBook stores it correctly for future pruning.
-    const toPull = [];
-    for (const entry of sharedWithMe) {
-      const did = String(entry.driveId || '').trim();
-      if (!did) continue;
-      let existing = getBookByDriveFileId ? await getBookByDriveFileId(did) : null;
-      if (!existing) existing = await getBookByDriveId(did);
-      if (!existing && entry.type === 'infodepo-channel') {
-        existing = getChannelByDriveFileId ? await getChannelByDriveFileId(did) : null;
-        if (!existing) existing = await getChannelByDriveId(did);
-      }
-      if (!existing && entry.type === 'infodepo-desk') {
-        existing = getDeskByDriveFileId ? await getDeskByDriveFileId(did) : null;
-        if (!existing) existing = await getDeskByDriveId(did);
-      }
-      if (!existing || !existing.modifiedTime || !entry.modifiedTime ||
-          new Date(entry.modifiedTime) > new Date(existing.modifiedTime)) {
-        toPull.push(ownerEmail ? { ...entry, ownerEmail } : entry);
-      }
-    }
-    console.log('[InfoDepo][viewerSync] toPull from linked folder:', toPull.length);
-    if (!toPull.length) return counts;
-
-    const r = await pullChangedItems(toPull, {
-      accessToken,
-      upsertDriveBook: (driveFile, blob, assets) =>
-        upsertDriveBook(driveFile, blob, assets, { silent: true }),
-      upsertDriveChannel: (driveFile, channelData) =>
-        upsertDriveChannel(driveFile, channelData, { silent: true }),
-      upsertDriveDesk: (driveFile, deskData, opts) =>
-        upsertDriveDesk(driveFile, deskData, { silent: true }),
-      lazyBooks: true,
-      onProgress: setSyncProgress,
-      onBatchComplete: loadAll,
-    });
-    return r;
+  // The viewer may have linked an owner's folder directly, without it being in the config.
+  const pullSharedFromLinkedFolder = async (io) => {
+    const index = await fetchOwnerIndex({ accessToken: io.accessToken, folderId: driveFolderId });
+    const owner = String(index?.ownerEmail || '').trim().toLowerCase();
+    if (!Array.isArray(index?.items) || owner === normalizedUserEmail) return null; // own folder: already handled
+    return pullSharedFromIndex(index, owner, { ...io, prune: false });
   };
 
-  const runOwnerSync = async () => {
-    console.log('[InfoDepo][ownerSync] runOwnerSync called', { userType, hasCredentials, inFlight: syncInFlightRef.current, driveFolderId });
-    if (userType === 'viewer') { console.log('[InfoDepo][ownerSync] blocked: userType=viewer'); return; }
-    if (!hasCredentials) { console.log('[InfoDepo][ownerSync] blocked: no credentials'); return; }
-    if (syncInFlightRef.current) { console.log('[InfoDepo][ownerSync] blocked: sync already in flight'); return; }
-    console.log('[InfoDepo][ownerSync] starting', { userType, driveFolderId, items: items.length, channels: channels.length, desks: desks.length });
+  /** Viewer sync: own desks first so they appear immediately, then everything shared by others. */
+  const viewerSync = async (accessToken) => {
+    const io = {
+      ...syncHelpers, accessToken, myEmail: googleUserEmail, lazyBooks: true,
+      onProgress: setSyncProgress, onBatchComplete: throttle(loadAll),
+    };
+    let deskResult = { backed: 0, backupFailed: 0, added: 0, updated: 0, skipped: 0 };
+    const viewerFolderId = getUserFolderId(googleUserEmail, userConfig);
+    if (viewerFolderId) {
+      setSyncProgress('Syncing your desks…');
+      deskResult = await runViewerDeskSyncPipeline({ ...io, folderId: viewerFolderId, ownerEmail: normalizedUserEmail });
+      if (deskResult.busy) return deskResult;
+      loadAll();
+    }
+    const peers = await syncSharedFromPeers({ ...io, config: userConfig });
+    let linked = null;
+    if (driveFolderId) {
+      linked = await pullSharedFromLinkedFolder(io).catch((err) => {
+        console.warn('[InfoDepo][viewerSync] linked folder pull failed:', err?.message);
+        return null;
+      });
+    }
+    loadAll();
+    const sum = (key) => peers[key] + (linked?.[key] || 0);
+    return {
+      sharedFor: googleUserEmail,
+      backed: deskResult.backed,
+      backupFailed: deskResult.backupFailed,
+      added: deskResult.added + sum('added'),
+      updated: deskResult.updated + sum('updated'),
+      skipped: deskResult.skipped + sum('skipped'),
+      removed: peers.removed,
+      failed: sum('failed'),
+    };
+  };
+
+  /** Shared start/finish handling for the manual and startup syncs. */
+  const runExclusive = async (work) => {
+    if (syncInFlightRef.current) return;
     syncInFlightRef.current = true;
     setIsSyncing(true);
     setSyncResult(null);
     setSyncProgress('');
     try {
-      const token = await getDriveTokenForScope(OWNER_DRIVE_SCOPE);
-
-      setSyncProgress('Backing up local items...');
-      const combined = await runOwnerSyncPipeline({
-        accessToken: token,
-        folderId: driveFolderId,
-        items,
-        channels,
-        desks,
-        ownerEmail: googleUserEmail,
-        config: userConfig,
-        onSetDriveId: (oldDriveId, storeName, newDriveId, syncMeta = null) =>
-          onSetDriveId(oldDriveId, storeName, newDriveId, { ...(syncMeta || {}), silent: true }),
-        onSetNoteFolderData: (noteDriveId, folderId, assetDriveIds) =>
-          onSetNoteFolderData(noteDriveId, folderId, assetDriveIds, { silent: true }),
-        onProgress: setSyncProgress,
-        getBookByDriveId,
-        getBookByDriveFileId,
-        getBookByName,
-        upsertDriveBook: (driveFile, blob, assets) =>
-          upsertDriveBook(driveFile, blob, assets, { silent: true }),
-        getImageByDriveId,
-        getImageByName,
-        upsertDriveImage,
-        getNotes,
-        getChannelByDriveId,
-        getChannelByDriveFileId,
-        upsertDriveChannel: (driveFile, channelData) =>
-          upsertDriveChannel(driveFile, channelData, { silent: true }),
-        getDeskByDriveId,
-        getDeskByDriveFileId,
-        upsertDriveDesk: (driveFile, deskData, opts) =>
-          upsertDriveDesk(driveFile, deskData, { silent: true }),
-        getLocalRecordsByOwnerEmail,
-        deleteItemByDriveId,
-        deleteChannelByDriveId,
-        getPdfAnnotationSidecar,
-        setPdfAnnotationDriveSync,
-        upsertDrivePdfAnnotation,
-        getAnnotationByDriveId,
-        setCoverImageDriveSync,
-        upsertDriveCoverImage,
-        mergeItemSharedWithByDriveId,
-        mergeChannelSharedWithByDriveId,
-        mergeDeskSharedWithByDriveId,
-        deleteDeskByDriveId,
-        clearDeskDirty,
-        onBatchComplete: loadAll,
-      });
-      console.log('[InfoDepo] ownerSync result:', combined);
-      loadAll();
-      setSyncResult(combined);
+      setSyncResult(await work(await getDriveTokenForScope(OWNER_DRIVE_SCOPE)));
     } catch (err) {
       console.error('Sync failed:', err);
-      setSyncResult({ error: err.message });
+      setSyncResult({ error: err?.message || 'Sync failed.' });
       resetDriveImplicitUploadToken();
       removeStoredAccessToken(credentials.clientId, OWNER_DRIVE_SCOPE);
     } finally {
@@ -818,101 +642,21 @@ export const Library = ({
     }
   };
 
-  const runViewerPeerSync = async () => {
-    console.log('[InfoDepo][viewerSync] runViewerPeerSync called', { userType, googleUserEmail, hasUserConfig: !!userConfig, inFlight: syncInFlightRef.current });
-    if (userType !== 'viewer') { console.log('[InfoDepo][viewerSync] blocked: userType is not viewer:', userType); return; }
-    if (syncInFlightRef.current) { console.log('[InfoDepo][viewerSync] blocked: sync already in flight'); return; }
-    if (!googleUserEmail) { console.log('[InfoDepo][viewerSync] blocked: no googleUserEmail'); return; }
-    if (!userConfig) { console.log('[InfoDepo][viewerSync] blocked: userConfig is null (VITE_CONFIG not set?)'); return; }
-    console.log('[InfoDepo][viewerSync] starting', { googleUserEmail, userConfig });
-    syncInFlightRef.current = true;
-    setIsSyncing(true);
-    setSyncResult(null);
-    setSyncProgress('');
-
-    let deskResult = { backed: 0, backupFailed: 0, added: 0, updated: 0, skipped: 0 };
-
-    try {
-      const token = await getDriveTokenForScope(OWNER_DRIVE_SCOPE);
-
-      const viewerFolderId = getUserFolderId(googleUserEmail, userConfig);
-      if (viewerFolderId) {
-        setSyncProgress('Backing up viewer desks…');
-        deskResult = await runViewerDeskSyncPipeline({
-          accessToken: token,
-          folderId: viewerFolderId,
-          desks,
-          ownerEmail: normalizedUserEmail,
-          onSetDriveId: (oldDriveId, storeName, newDriveId, syncMeta = null) =>
-            onSetDriveId(oldDriveId, storeName, newDriveId, { ...(syncMeta || {}), silent: true }),
-          onProgress: setSyncProgress,
-          upsertDriveDesk: (driveFile, deskData, opts) =>
-            upsertDriveDesk(driveFile, deskData, { silent: true }),
-          onBatchComplete: loadAll,
-        });
-      }
-
-      setSyncProgress('Checking shared content from configured users...');
-      const peerResult = await syncSharedFromPeers({
-        accessToken: token,
-        myEmail: googleUserEmail,
-        config: userConfig,
-        getBookByDriveId,
-        getBookByDriveFileId,
-        upsertDriveBook: (driveFile, blob, assets) =>
-          upsertDriveBook(driveFile, blob, assets, { silent: true }),
-        getChannelByDriveId,
-        getChannelByDriveFileId,
-        upsertDriveChannel: (driveFile, channelData) =>
-          upsertDriveChannel(driveFile, channelData, { silent: true }),
-        getDeskByDriveId,
-        getDeskByDriveFileId,
-        upsertDriveDesk: (driveFile, deskData, opts) =>
-          upsertDriveDesk(driveFile, deskData, { silent: true }),
-        getLocalRecordsByOwnerEmail,
-        deleteItemByDriveId,
-        deleteChannelByDriveId,
-        deleteDeskByDriveId,
-        upsertDriveCoverImage,
-        onProgress: setSyncProgress,
-        onBatchComplete: loadAll,
-        lazyBooks: true,
+  const runOwnerSync = () => {
+    if (userType === 'viewer' || !hasCredentials) return undefined;
+    return runExclusive(async (accessToken) => {
+      const result = await runOwnerSyncPipeline({
+        ...syncHelpers, accessToken, folderId: driveFolderId, ownerEmail: googleUserEmail, config: userConfig,
+        onProgress: setSyncProgress, onBatchComplete: loadAll,
       });
-
-      // Also check the viewer's linked driveFolderId as a direct owner folder.
-      let linkedResult = { added: 0, updated: 0, skipped: 0 };
-      if (driveFolderId) {
-        setSyncProgress('Checking linked Drive folder for shared content…');
-        try {
-          linkedResult = await pullSharedFromLinkedFolder(token, driveFolderId, googleUserEmail);
-          if (linkedResult.added > 0 || linkedResult.updated > 0) loadAll();
-        } catch (err) {
-          console.warn('[InfoDepo][viewerSync] linked folder pull failed:', err?.message);
-        }
-      }
-
       loadAll();
-      setSyncResult({
-        sharedFor:    googleUserEmail,
-        backed:       deskResult.backed,
-        backupFailed: deskResult.backupFailed,
-        added:        deskResult.added + peerResult.added + linkedResult.added,
-        updated:      (deskResult.updated || 0) + (peerResult.updated || 0) + (linkedResult.updated || 0),
-        skipped:      deskResult.skipped,
-        removed:      peerResult.removed || 0,
-        failed:       peerResult.failed,
-        peerAdded:    peerResult.added + linkedResult.added,
-        peerRemoved:  peerResult.removed || 0,
-        peerFailed:   peerResult.failed,
-      });
-    } catch (err) {
-      setSyncResult({ error: err?.message || 'Viewer sync failed.' });
-      removeStoredAccessToken(credentials.clientId, OWNER_DRIVE_SCOPE);
-    } finally {
-      syncInFlightRef.current = false;
-      setIsSyncing(false);
-      setSyncProgress('');
-    }
+      return result;
+    });
+  };
+
+  const runViewerPeerSync = () => {
+    if (userType !== 'viewer' || !googleUserEmail || !userConfig) return undefined;
+    return runExclusive(viewerSync);
   };
 
   const runSync = () => (userType === 'viewer' ? runViewerPeerSync() : runOwnerSync());
@@ -934,29 +678,16 @@ export const Library = ({
     try {
       const token = await getDriveTokenForScope(OWNER_DRIVE_SCOPE);
       if (!token) return;
-      let capturedDriveId = null;
-      let capturedModifiedTime = null;
-      const wrappedOnSetDriveId = async (oldDriveId, storeName, newDriveId, meta) => {
-        await onSetDriveId(oldDriveId, storeName, newDriveId, meta);
-        capturedDriveId = newDriveId;
-        capturedModifiedTime = meta?.modifiedTime;
-      };
-      const result = await backupSingleDesk(desk, { accessToken: token, folderId: driveFolderId, onSetDriveId: wrappedOnSetDriveId, signal: controller.signal });
-      if (result === 'backed' && capturedDriveId) {
-        try {
-          await updateOwnerIndexEntry(capturedDriveId, {
-            modifiedTime: capturedModifiedTime || '',
-            name: desk.name,
-            type: 'infodepo-desk',
-            sharedWith: Array.isArray(desk.sharedWith) ? desk.sharedWith : [],
-            tags: Array.isArray(desk.tags) ? desk.tags : [],
-          }, { accessToken: token, folderId: driveFolderId, ownerEmail: normalizedUserEmail });
-          // only clear dirty after BOTH blob upload AND index update succeed
-          await clearDeskDirty(deskId).catch(() => {});
-        } catch (indexErr) {
-          console.warn('[InfoDepo] index update after desk backup failed:', indexErr.message);
-        }
-      }
+      const uploaded = await backupSingleDesk(desk, { ...syncHelpers, accessToken: token, folderId: driveFolderId, signal: controller.signal });
+      if (uploaded === 'skipped') return;
+      const saved = await syncHelpers.getRecord('desks', uploaded.driveId);
+      if (!saved) return;
+      await patchOwnerIndex({
+        accessToken: token, folderId: driveFolderId, ownerEmail: normalizedUserEmail, upserts: [buildIndexEntry(saved, 'desks')],
+      });
+      // Clean only once both the file and the index are on Drive.
+      await syncHelpers.patchRecords([deskCleanPatch(uploaded)]);
+      syncHelpers.refresh();
     } catch (err) {
       if (err?.name !== 'AbortError') console.warn('[InfoDepo] single desk backup failed:', err.message);
     } finally {
@@ -1027,15 +758,11 @@ export const Library = ({
       channels,
       desks,
       fetchOwnerIndex,
-      upsertDriveBook: (driveFile, blob, assets) =>
-        upsertDriveBook(driveFile, blob, assets, { silent: true }),
-      upsertDriveChannel: (driveFile, channelData) =>
-        upsertDriveChannel(driveFile, channelData, { silent: true }),
-      upsertDriveDesk: (driveFile, deskData, opts) =>
-        upsertDriveDesk(driveFile, deskData, { silent: true }),
+      ...syncHelpers,
       lazyBooks: true,
-      onBatchComplete: loadAll,
+      onBatchComplete: throttle(loadAll),
     });
+    loadAll();
   };
 
   onRegisterDeskLayoutSync?.(pullDeskLayoutMissing);
@@ -1046,7 +773,8 @@ export const Library = ({
     try {
       const token = await getDriveTokenForScope(OWNER_DRIVE_SCOPE);
       if (!token) return;
-      await syncSingleDeskFromDrive(desk, { accessToken: token, upsertDriveDesk });
+      await syncSingleDeskFromDrive(desk, { accessToken: token, upsertDriveDesk: syncHelpers.upsertDriveDesk });
+      loadAll();
       await pullDeskLayoutMissing(desk);
     } catch (err) {
       console.warn('[InfoDepo] initial desk sync failed:', err.message);
@@ -1471,7 +1199,9 @@ export const Library = ({
       {
         className: `mb-4 px-4 py-2 rounded-xl text-sm flex items-center justify-between ${syncResult.error ? 'bg-red-100 text-red-700 border border-red-200' : syncResult.failed > 0 ? 'bg-amber-100 text-amber-700 border border-amber-200' : 'bg-teal-100 text-teal-700 border border-teal-200'}`,
       },
-      syncResult.error
+      syncResult.busy
+        ? 'Another tab is already syncing this library.'
+        : syncResult.error
         ? `Sync failed: ${syncResult.error}`
         : [
             syncResult.sharedFor && `Account ${syncResult.sharedFor}`,
@@ -1480,7 +1210,7 @@ export const Library = ({
             `${syncResult.added} added`,
             `${syncResult.updated} updated`,
             `${syncResult.skipped} unchanged`,
-            syncResult.removed > 0 && `${syncResult.removed} removed (share revoked)`,
+            syncResult.removed > 0 && `${syncResult.removed} removed (deleted or no longer shared)`,
             syncResult.failed > 0 && `${syncResult.failed} inaccessible (owner may need to re-apply share permissions)`,
           ].filter(Boolean).join(', '),
       React.createElement(
@@ -1852,6 +1582,10 @@ export const Library = ({
               )
             )
           ),
+
+          isEditor && hasCredentials && React.createElement(DriveDuplicates, {
+            syncHelpers, folderId: driveFolderId, ownerEmail: normalizedUserEmail, disabled: isSyncing,
+          }),
 
           // Section 2: Google Account
           React.createElement(

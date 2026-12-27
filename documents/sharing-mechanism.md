@@ -39,7 +39,7 @@ When an owner changes `sharedWith` from a tile:
    - every recipient in `sharedWith` has Drive reader access to the file
    - recipients are removed when no longer present
    - recipients can read `_infodepo_index.json` (so they can discover shared items)
-4. On sync, owner index is re-written with the latest metadata.
+4. The item's index entry is patched with the latest metadata. The file itself is not uploaded again.
 
 ## Receiver flow (discover and download)
 

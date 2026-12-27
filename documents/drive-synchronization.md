@@ -2,111 +2,99 @@
 
 InfoDepo synchronization is based on owner folders plus item-level sharing metadata (`sharedWith`).
 
+## Principles
+
+1. **A file is identified by its Google file ID, never by its name.** Two files called `Untitled.md` are two items.
+2. **Drive reports what changed.** After the first sync only `changes.list` is asked; the folder is not listed again.
+3. **The index is patched, never rebuilt.** A device can only touch entries it changed, so it cannot drop another device's entries.
+4. **Unsaved local edits win.** They survive remote updates, remote deletions and edits made during an upload.
+
 ## Code map
 
 | File | Role |
 |------|------|
-| `utils/libraryDriveSync.js` | `runOwnerSyncPipeline` and `runViewerDeskSyncPipeline` orchestration |
-| `utils/driveSync.js` | `classifyChanges`, `backupChangedItems`, `pullChangedItems`, `syncFolderAssetsAndSidecars`; single-item helpers |
-| `utils/ownerIndex.js` | write/read `_infodepo_index.json`; `updateOwnerIndexEntry` for per-edit patches |
-| `utils/peerSync.js` | peer discovery/download/prune for shared content |
-| `components/Library.js` | owner `runOwnerSync` (manual Sync + one startup run per page load); per-edit desk debounce; registers sync functions with `App.js` |
-| `App.js` | Header **Sync** calls the owner sync function registered from `Library` (`syncFnRef`); gates first desk display until initial sync resolves; `Library` stays mounted (hidden) so Sync works from desk/reader views; `setSharedWithFnRef` routes Desk sharing changes through the full `handleSetSharedWith` flow |
+| `utils/libraryDriveSync.js` | `runOwnerSyncPipeline`, `runViewerDeskSyncPipeline`: order of steps, deletions, desk merges, trace line |
+| `utils/driveSync.js` | `classifyChanges` (pure) and the upload/download steps |
+| `utils/driveChanges.js` | what changed on Drive: `changes.list` cursor or full folder listing |
+| `utils/driveClient.js` | every Drive request: retry/backoff, reserved IDs, 6-worker pool, locks, counters |
+| `utils/ownerIndex.js` | `loadOwnIndex`, `patchOwnerIndex`, `buildIndexEntry`; `fetchOwnerIndex` for peers |
+| `utils/peerSync.js` | shared content: download and prune |
+| `utils/syncRecords.js` | pure helpers: dirty checks, ownership, fields that never leave the device |
+| `utils/ownerSyncWiring.js` | `ownerSyncHelpers(db)`: the `useIndexedDB` functions the pipeline needs, in silent mode |
+| `utils/driveDuplicates.js` | find duplicate files on Drive and move selected ones to Trash |
+| `components/Library.js` | runs syncs (startup, Sync button, per-desk debounce) and shows progress |
+| `App.js` | builds `syncHelpers`; Header **Sync** calls the function registered by `Library` (`syncFnRef`) |
 
 ---
 
 ## Owner pipeline
 
-`runOwnerSyncPipeline(...)` executes seven steps sequentially:
+`runOwnerSyncPipeline` runs in one tab at a time (Web Lock `infodepo:sync`). A second tab returns `{ busy: true }`.
 
-### Step 1 — Fetch + merge Drive index
+1. **Merge local duplicates.** `dedupeLocalRecords` joins rows that point at the same Drive file, keeps the one with data, merges tags and sharing, and repoints desk layouts.
+2. **Ask what changed.** Loads the index and, in parallel, `fetchRemoteState`. After a *full* listing, index entries whose file is not in the folder are looked up one by one: missing files are treated as removed, and files owned by someone else leave the index. The user's own files in another folder are left alone.
+3. **Apply deletions**, then copy tags and sharing from the index to rows without local metadata edits.
+4. **Classify** (`classifyChanges`, no I/O): `toBackup`, `toPull`, `toMerge` (desks changed on both sides), `toIndex`, `drops`.
+5. **Upload**: merge conflicting desks, upload items and channels, then desks (their layouts refer to the new file IDs), then annotations and covers.
+6. **Patch the index** once with everything that changed. Records stop being pending only after this succeeds.
+7. **Download** changed items, covers, and files placed in the folder by hand.
+8. **Save the cursor**, only if nothing failed to download. Otherwise the next sync sees the same changes again.
+9. **Peers** (`syncSharedFromPeers`), if `config.json` is available.
 
-Fetches `_infodepo_index.json` from Drive (one API call). For each entry, compares `sharedWith` against the local IDB record. If they differ, patches the local record via `mergeItem/Channel/DeskSharedWithByDriveId`. The fetched `driveIndex` object is held in memory for Step 2.
+Each run logs one line, for example `[InfoDepo][sync] owner sync: 190ms, 2 requests, ↓12KB ↑0KB (changes …, upload …)`.
 
-### Step 2 — Classify changes (`classifyChanges`)
+Standalone images (`images` store) are uploaded only by their tile's Upload button. Sync downloads them but does not upload them.
 
-`classifyChanges(driveIndex, syncItems, syncChannels, syncDesks)` is a **pure function** (no I/O) that compares the Drive index against local arrays to produce two lists:
+### The change cursor
 
-| List | Criteria |
-|------|----------|
-| `toBackup` | No `driveFileId` locally, OR `driveFileId` not in index, OR `localModifiedAt > indexEntry.modifiedTime` |
-| `toPull` | `indexEntry.modifiedTime > local.modifiedTime`, OR index Google id absent from local `driveFileId` set |
+Stored in `localStorage` as `infodepo_sync_cursor:{email}:{folderId}`. A full listing happens when there is no cursor, the cursor has expired, or no local row has a Drive copy (the database was cleared).
 
-Items with `idbStore === 'images'` are excluded from `toBackup` (standalone image files are handled by Step 6). Duplicates in `toPull` are deduplicated by index `driveId` (Google file id).
+### Uploads that cannot duplicate
 
-Local records keep a permanent local `driveId`; the owner index still uses Google file ids as `driveId` in JSON entries. Local matching is via `driveFileId`.
+A new file gets its ID **before** it is created: an ID is reserved with `files.generateIds`, saved on the row (`pendingDriveFileId`), then used in the create request. If the response is lost and the upload is retried, Drive answers `409` and the upload becomes an update.
 
-### Step 3 — Backup changed items (`backupChangedItems`)
+| Response | Action |
+|---|---|
+| `404` on update | the file is gone: create it again |
+| `403` rate limit, `429`, `5xx` | wait and retry (respects `Retry-After`) |
+| `403` permission | reported as failed; never creates a copy |
 
-Uploads only the pre-classified `toBackup` list. Each entry is processed according to its `storeName`:
+The first upload **changes the row's `driveId`** from `local:…` to the Google ID (see [data-stores.md](data-stores.md)). `onSetDriveId` returns the new key as `newDriveId`; every later write must use it.
 
-| Type | Logic |
-|------|-------|
-| Items (books, notes, videos) | `noteBundleNeedsBackup` safety gate; note bundles → create/reuse folder; simple files → PATCH or POST |
-| Channels | Serialize with `_type: 'infodepo-channel'`; PATCH or POST |
-| Desks | Delegate to `backupSingleDesk`; PATCH or POST |
+A per-item lock (`item:{driveId}`) is shared by Sync, the tile Upload button and desk auto-backup.
 
-PDF annotation sidecars and cover image sidecars iterate the **full** items list (these can become dirty independently of the main blob). Returns `{ backed, failed, updatedEntries }` where `updatedEntries` is `[{ localDriveId, storeName, driveFileId, modifiedTime, driveFolderId? }]`.
+### The index file
 
-After this step, `syncItems/syncChannels/syncDesks` are patched with new `driveFileId` values and `modifiedTime` from `updatedEntries` (local `driveId` unchanged) so the index write in Step 4 is accurate.
+```json
+{
+  "updatedAt": "…",
+  "ownerEmail": "owner@example.com",
+  "items": [{ "driveId": "<google id>", "name": "…", "type": "…", "modifiedTime": "…",
+              "sharedWith": [], "tags": [], "size": 0, "coverImageDriveId": "…", "driveFolderId": "…" }],
+  "deleted": [{ "driveId": "<google id>", "deletedAt": "…" }]
+}
+```
 
-### Step 4 — Write owner index
+`patchOwnerIndex({ upserts, deletes, drops })` reads the live index, applies the change and writes it back under a lock. If the index cannot be read it throws, so an outage never replaces a good index with an empty one. The lock covers tabs of one browser; two devices writing in the same instant can still overwrite each other. Missing entries are added back by the next sync of the device that holds the item.
 
-Writes `_infodepo_index.json` with the merged + patched state. **Skipped** unless:
-- At least one local item has a `driveFileId` (guards against overwriting a valid Drive index on first sync), AND
-- Either something was backed up (`backupResult.updatedEntries.length > 0`) OR `sharedWith` was patched in Step 1.
+### Deletions
 
-The index entry for each item now includes `driveFolderId` for note bundles, enabling Step 5 to list the correct subfolder without a root folder scan.
-
-### Step 5 — Pull changed items (`pullChangedItems`)
-
-Downloads only the `toPull` entries by fetching each `driveId` directly — no full folder listing. Files are dispatched by entry type:
-
-| Type | Action |
-|------|--------|
-| `infodepo-channel` | Fetch JSON → `upsertDriveChannel` |
-| `infodepo-desk` | Fetch JSON → `upsertDriveDesk` |
-| Note (`.md`) with `driveFolderId` | List subfolder, download `.md` + image assets → `upsertDriveBook` |
-| Note without `driveFolderId` | Download `.md` directly (degraded: no assets) |
-| Binary (EPUB, PDF, TXT) with `lazyBooks` | Metadata only (`data: null`) → `upsertDriveBook` |
-| YouTube (`.youtube`) | Fetch JSON, parse URL → rewrite to `application/x-youtube` blob |
-| Other JSON | Fetch and pass directly → `upsertDriveBook` |
-
-`sharedWith` and `tags` from the index entry are embedded in the `driveFile` object passed to upsert callbacks, so no separate `withIndexMeta` wrapper is needed.
-
-### Step 6 — Sync images and sidecars (`syncFolderAssetsAndSidecars`)
-
-Lists the root Drive folder once to discover files not tracked by the index:
-
-| Phase | Content |
-|-------|---------|
-| PDF annotation sidecars | JSON files matching `.infodepo-pdf-annotations.json` pattern |
-| User images (Phase 3) | Non-cover image files; matched to parent notes by markdown `![](filename)` scan |
-| Cover sidecars (Phase 4) | Silent; not counted in progress; skip if `coverImageDriveId` already matches |
-
-Note bundle image assets in subfolders are handled by `pullChangedItems` (Step 5), not here.
-
-### Step 7 — Peer sync (`syncSharedFromPeers`)
-
-Downloads content shared by other owners. Uses a two-phase approach (index gather → prune + download). See [Viewer shared-content sync](#viewer-shared-content-sync) for details.
+| Deleted | Other devices |
+|---|---|
+| In the app | A tombstone in `deleted` removes the row, unless it has unsaved edits |
+| Directly in Drive | Rows without data are removed. Rows holding data are kept and flagged `driveMissing`, and are not uploaded again unless edited |
 
 ---
 
 ## Dirty detection
 
-| Field | Set when | Used for |
-|-------|----------|----------|
-| `localModifiedAt` | User edits locally (IDB write) | Backup dirty check in `classifyChanges` |
-| `modifiedTime` | After backup upload (Drive response) or after download from Drive | Pull skip check in `classifyChanges` |
+| Field | Meaning |
+|-------|---------|
+| `localModifiedAt > modifiedTime` | content was edited here and must be uploaded (items, channels) |
+| `dirty` | the same for desks |
+| `metaDirtyAt` | tags, sharing or cover changed here: patch the index, do **not** upload the file. `null` = clean; missing = row from before this field existed |
 
-Invariant after successful backup or download: `localModifiedAt ≤ modifiedTime`, so the item is clean on the next sync.
-
-`classifyChanges` compares `localModifiedAt` against the **index** `modifiedTime` (not local `modifiedTime`). This is more correct than the previous approach — it detects when Drive was updated by another device even if the local `modifiedTime` hasn't been written yet.
-
-Helper functions in `utils/driveSync.js`:
-- `itemNeedsBackupUpload(item)` — requires blob; checks `driveId` missing or `localModifiedAt > modifiedTime`.
-- `deskNeedsBackupUpload(desk)` — same logic without blob requirement.
-- `channelNeedsBackupUpload(ch)` — same as desk.
+`modifiedTime` is always the Drive revision this device last saw. State is cleared only if the row has not changed since the upload began, so an edit made meanwhile stays pending.
 
 ---
 
@@ -126,6 +114,8 @@ Desk records are serialized as `<name>.desk.json` with `_type: 'infodepo-desk'` 
 }
 ```
 
+Fields that describe one device's copy (`driveId`, `dirty`, `baseSnapshot`, timestamps, …) are removed on upload **and** download by `stripLocalFields`.
+
 ### Per-edit auto-upload (debounced)
 
 Every user edit on the Desk canvas calls one of three commit functions (`commitLayout`, `commitConnections`, `commitTextItems`). Each commit:
@@ -134,26 +124,20 @@ Every user edit on the Desk canvas calls one of three commit functions (`commitL
 2. Calls `onDeskModified(desk.id)` → `itemBackupFnRef.current(id, 'desks')` in App.js → `triggerDeskBackup(id)` in Library.js.
 3. A **3-second debounce** per desk ID resets on each call. Only after 3 s of inactivity on that desk does the upload fire.
 4. At fire time, the latest desk is read from `desksRef.current` (a ref kept in sync with the `desks` prop), so rapid edits collapse to a single upload of the final state.
-5. `backupSingleDesk(desk, { accessToken, folderId, onSetDriveId })` uploads to Drive (PATCH or POST), then writes `modifiedTime` back to IDB.
-6. After a successful backup, `updateOwnerIndexEntry(driveId, { modifiedTime, name, type, sharedWith, tags }, ...)` patches the Drive index so the next sync on any device sees the updated timestamp immediately.
+5. `backupSingleDesk` uploads the file (update, or create with a reserved ID).
+6. `patchOwnerIndex` updates the desk's index entry, and only then is the desk marked clean.
 
 The per-edit path is guarded: only `master` / `editor` roles trigger it; viewers never upload via this path.
 
 **No-op guard:** the drag-bar/text/connection-handle `pointerUp` handlers in `Desk.js` (`onHandlePointerUp`, `onTextHandlePointerUp`, `endDragLineHandle`) only call the commit function when the dragged position(s) actually differ from the drag-start snapshot. A plain click-to-select (`pointerdown` immediately followed by `pointerup`, or a drag that snaps back to its starting grid cell) reaches the same handler but is skipped — it does not bump `localModifiedAt`, mark the desk dirty, push undo history, or queue a Drive upload. Only genuine repositioning does.
 
-**Cancelling a pending auto-backup:** a desk tile showing the amber "pending" sync status (`components/DataTile.js`'s `syncStatusRow`, added by `getDriveSyncStatus`) has a **Cancel** link next to it, shown for editors on desk tiles only. It calls `cancelDeskBackup(deskId)` in `Library.js`, which clears the 3-second debounce timer if the upload hasn't fired yet, or aborts the in-flight `fetch` via `AbortController` if it has (the signal is threaded through `backupSingleDesk` → `drivePatchMultipart`/`drivePostMultipart`/`findExistingDriveFile` in `utils/driveSync.js`). This only defers the automatic per-edit push — the desk stays dirty (`localModifiedAt > modifiedTime`) and is still picked up by the next manual **Sync** or full pipeline run; it does not revert the edit or mark the record clean.
+**Cancelling a pending auto-backup:** a desk tile showing the amber "pending" sync status (`components/DataTile.js`'s `syncStatusRow`, added by `getDriveSyncStatus`) has a **Cancel** link next to it, shown for editors on desk tiles only. It calls `cancelDeskBackup(deskId)` in `Library.js`, which clears the 3-second debounce timer if the upload hasn't fired yet, or aborts the in-flight `fetch` via `AbortController` if it has (the signal is threaded through `backupSingleDesk` → `driveSaveFile` in `utils/driveClient.js`). This only defers the automatic per-edit push — the desk stays `dirty` and is still picked up by the next manual **Sync** or full pipeline run; it does not revert the edit or mark the record clean.
 
 **Manually resolving a pending desk:** the same pending indicator also shows a **Sync now** link (editors only). It calls `syncDeskNow(deskId)` in `Library.js`, which cancels any scheduled/in-flight auto-backup for that desk (so the two paths never race) and immediately runs `runDeskBackupNow(deskId)` — the same upload-and-index-update logic the 3-second debounce eventually runs, just triggered right away instead of waiting. `deskSyncNowIds` (a `Set` of desk driveIds) drives an in-flight "Syncing…" state on the button while the push is running. This is the only way to force-resolve a dirty desk on demand without waiting for the debounce or running a full library Sync — items/channels already have this via their per-tile Upload button (`onUpload` in `useDriveTileUpload.js`), which re-PATCHes the record and clears its dirty state the same way.
 
-### Full pipeline upload
+### Conflicts
 
-`backupChangedItems` now handles desks by delegating to `backupSingleDesk` (no code duplication). It runs as Step 3 of `runOwnerSyncPipeline` on manual Sync and on startup.
-
-### Pull from Drive
-
-`pullChangedItems` Step 5 downloads desk JSON files and calls `upsertDriveDesk`. The record is updated only if `driveFile.modifiedTime > existing.modifiedTime`; otherwise `'skipped'` is returned.
-
-Because **backup runs before pull** in the pipeline, dirty local desks are normally uploaded first; the pull step then compares against the updated `modifiedTime` from the upload response.
+A desk edited here and on another device goes to `toMerge`: the remote file is downloaded and 3-way merged (`utils/deskMerge.js`, using `baseSnapshot`), and the result is uploaded in the same sync. `upsertDriveDesk` never replaces a dirty desk, whatever mode it is called with.
 
 ---
 
@@ -186,46 +170,39 @@ Binary book files (EPUB, PDF, TXT — anything with a non-JSON, non-Markdown MIM
 
 ---
 
+Files already downloaded are refreshed during sync only up to 10 MB; larger ones are fetched again when opened.
+
+---
+
 ## Viewer shared-content sync
 
-For `viewer`, `Library.js` triggers `syncSharedFromPeers` once after role/config are ready. Two-phase approach:
+`syncSharedFromPeers` runs for viewers on load and on Sync, and as the last step of the owner pipeline:
 
-**Phase 1 — index gathering:**
-1. List peers from `config.users` that have `folderId`.
-2. Fetch each peer's `_infodepo_index.json`.
-3. Filter entries where `sharedWith` contains the viewer email.
-4. Accumulate `peerData[]` and compute `globalTotal`.
+1. List peers in `config.users` that have a `folderId` and fetch their `_infodepo_index.json` in parallel.
+2. Keep entries where `sharedWith` contains the signed-in email.
+3. Remove local rows owned by that peer that are no longer shared. This happens only if the peer's index was read successfully.
+4. Download entries that are new or newer (books as metadata only) and their covers.
 
-**Phase 2 — prune + download:**
-5. For each peer: prune local rows whose `driveId` is no longer in the peer's shared set.
-6. For each shared entry: upsert — binary books as metadata-only (`lazyBooks: true`), JSON eagerly.
-7. For each entry with `coverImageDriveId`, download the cover sidecar.
+Peers' items are never written to the user's own index.
 
 ---
 
 ## Viewer desk sync
 
-Viewers back up their own desks to a personal Drive folder (folder ID set by master in Manage Users). `runViewerDeskSyncPipeline` uses the same classification-based approach as the owner pipeline, but desks-only:
-
-1. **Fetch** — `fetchOwnerIndex` with viewer's `folderId` (may be null on first run).
-2. **Classify** — `classifyChanges(driveIndex, [], [], desks)` — only desks.
-3. **Backup** — `backupChangedItems(toBackup, ...)` — dirty desks only.
-4. **Write index** — if anything was backed up, write the viewer's `_infodepo_index.json`.
-5. **Pull** — `pullChangedItems(toPull, { upsertDriveDesk })` — desks only.
-
-No folder listing (`syncFolderAssetsAndSidecars`) is performed for the viewer folder, as it contains only desk JSON files.
+`runViewerDeskSyncPipeline` uploads and downloads only the desks the viewer created, in the viewer's own folder (set by the master in Manage Users). It uses the same classification, merge and index code as the owner pipeline and never lists the folder.
 
 ---
 
-## Cover image sidecar backup and sync
+## Cover images
 
-**Filename:** `${item.name}.infodepo-cover.${ext}` (`isCoverSidecarFilename` detects these).
+**Filename:** `${item.name}.infodepo-cover.${ext}`. Covers are matched by `coverImageDriveId`, not by filename. A replaced cover is uploaded as a new file and the old one is moved to Trash (`replacedCoverDriveId`).
 
-**Backup:** `backupChangedItems` iterates all items looking for `coverImage.data && !coverImageDriveId` → POST blob → `onSetCoverImageDriveSync` persists Drive ID.
+---
 
-**Pull (Phase 4 in `syncFolderAssetsAndSidecars`):** `upsertDriveCoverImage({ driveId, parentItemName, mimeType, modifiedTime }, blob)` — parent item found by stripping the sidecar suffix from the filename.
+## Cleaning up duplicates
 
-**Peer sync:** if `entry.coverImageDriveId` is set, cover blob is fetched after the main item.
+- **Local rows:** step 1 of every owner sync.
+- **Files on Drive:** System Settings → **Find duplicates** lists files with the same name and checksum, plus covers no item uses. Selected files go to Drive's Trash after confirmation; nothing is deleted permanently.
 
 ---
 
@@ -233,15 +210,13 @@ No folder listing (`syncFolderAssetsAndSidecars`) is performed for the viewer fo
 
 Both owner and viewer syncs show a unified `X / N` counter in the Library's in-body banner while `isSyncing` is true. The Header Sync button keeps a fixed "Syncing..." label with a spinning sync icon; the current progress string appears only on hover via the button's `title` tooltip.
 
-`pullChangedItems` counts total entries (`toPull.length`) before any downloads start and emits `idx / total` per item. `syncFolderAssetsAndSidecars` emits progress per image. Cover sidecars are excluded from counting.
-
-Neither `pullChangedItems` nor `syncFolderAssetsAndSidecars` clears the progress message on completion — the `finally` block in `Library.js` is the sole clearer via `setSyncProgress('')`.
+The `finally` block in `Library.js` is the only place that clears the message, via `setSyncProgress('')`.
 
 ---
 
-## Rendering strategy during sync
+## Rendering during sync
 
-Sync paths use silent upserts (`{ silent: true }`) and a final `loadAll()` flush at the end of the pipeline. This avoids repeated re-renders during long sync runs. The per-edit desk debounce path does NOT use silent mode — each `backupSingleDesk` call writes `modifiedTime` back immediately so the item is marked clean.
+The helpers from `ownerSyncHelpers` write silently. The pipeline reports finished batches through `onBatchComplete`, limited to about one library refresh per second.
 
 ---
 
@@ -251,19 +226,11 @@ When the owner changes an item's `sharedWith` — from either Library tiles or D
 
 1. Local `setItemSharedWith` (IDB write)
 2. Targeted ACL reconcile (`applySharedWithToDriveFiles`)
-3. Owner index rewrite (`writeOwnerIndex`) so viewers can discover changes immediately
+3. Index patch for that item (`patchOwnerIndex`) so viewers can discover changes immediately
 
-`handleSetSharedWith` in `Library.js` implements this flow. The Desk component receives it through a ref registration pattern (`setSharedWithFnRef` in `App.js`, registered via `onRegisterSetSharedWith`), identical to how `syncFnRef` and `itemBackupFnRef` are wired. This ensures Desk tiles never bypass ACL reconcile or index rewrite.
+`handleSetSharedWith` in `Library.js` implements this flow. The Desk component receives it through a ref registration pattern (`setSharedWithFnRef` in `App.js`, registered via `onRegisterSetSharedWith`), identical to how `syncFnRef` and `itemBackupFnRef` are wired. This ensures Desk tiles never bypass ACL reconcile or the index patch.
 
 When a desk's `sharedWith` is updated, newly added emails are also propagated to every item in the desk layout that already has a `driveId`. Removal does **not** revoke item-level access (items may be independently shared elsewhere).
-
----
-
-## Index consistency
-
-The index lives only on Drive (`_infodepo_index.json`). After `pullChangedItems` downloads an item, the local IDB record's `modifiedTime` is updated to match the Drive file's timestamp. On the next sync cycle, `fetchOwnerIndex` re-reads the Drive index (unchanged since pull), compares against the now-updated local `modifiedTime` → item is clean. No additional write needed after pulling.
-
-After `backupChangedItems`, `syncItems/syncChannels/syncDesks` are patched with `updatedEntries` before the index is written, ensuring newly uploaded items (with freshly assigned driveIds) appear in the index immediately.
 
 ---
 

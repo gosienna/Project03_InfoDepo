@@ -6,6 +6,7 @@
 |---------|-------------|
 | `npm run test:epub` | Opens `test_epub.html` in a browser window — visual EPUB test |
 | `npm run test:epub:headless` | Runs `test_epub.html` via Playwright (headless Chromium) — outputs console to terminal |
+| `npm run test:sync:headless` | Drive sync scenarios against an in-memory fake Drive (needs no account or dev server) |
 | `npm run test:drive` | Node.js script — validates `.env` credentials and lists files in test Drive folder |
 
 ---
@@ -67,6 +68,19 @@ npm run dev
 # Terminal 2
 npm run test:epub:headless
 ```
+
+---
+
+## Drive Sync Test (`test-sync-browser.js`)
+
+Runs the real `useIndexedDB` hook and sync pipelines in headless Chromium against `scripts/sync-harness/fake-drive.js`. Each scenario gets its own fake Drive, and each "device" its own browser profile. Covers duplicates, lost responses, rate limits, conflicts, deletions, viewers, the app UI, and the request count of a no-change sync.
+
+```
+npm run test:sync:headless              # all scenarios
+npm run test:sync:headless -- "cover"   # only scenarios whose name contains "cover"
+```
+
+It starts its own Vite server on port 3117. Set `CHROMIUM_PATH` to use a browser other than Playwright's own.
 
 ---
 

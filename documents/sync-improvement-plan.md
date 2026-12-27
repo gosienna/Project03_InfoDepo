@@ -1,6 +1,8 @@
 # Sync Improvement Plan — Notes images & Desk conflict merging
 
-Status: proposed (not yet implemented). Scope of this document: **Phase 1** (stop
+> **Superseded.** Sync was redesigned; see [`drive-synchronization.md`](drive-synchronization.md). The function names and problems below describe the old code.
+
+Status: historical proposal. Scope of this document: **Phase 1** (stop
 data loss) and **Phase 2** (correct desk sync with conflict merging). Phases 3–4
 are summarized at the end for context but intentionally left undetailed.
 
